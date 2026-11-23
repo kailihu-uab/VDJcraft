@@ -180,17 +180,17 @@ Optional parameter:
 The output directory includes (test file output results are in test_out folder):
 ```
 vdjcraft_report.tsv                     Final report of VDJcraft. A list of confident VDJC identifications from long-read transcriptome data, including count,v_gene,d_gene,j_gene,c_gene,cdr_sequence,aa_sequence
-vdjc_original.csv                       A list of confident VDJ original calls before error correction from input fastq file. Includes gene names, gene sequences, name of VDJC-supporting reads.
+vdjc_original.tsv                       A list of confident VDJ original calls before error correction from input fastq file. Includes gene names, gene sequences, name of VDJC-supporting reads.
 vdjc_corrected.fa                       Corrected sequences after error correction.
 vdjc_corrected.tsv                      Report after error correction.
-cdr1.csv                                A full list of detected CDR1 identification and sequences, includes read name, related V genes, CDR1 sequences.
-cdr2.csv                                A full list of detected CDR2 identification and sequences, includes read name, related V genes, CDR2 sequences.
-cdr3.csv                                A full list of detected CDR3 identification and sequences, includes read name, related V genes, CDR3 sequences.
+cdr1.tsv                                A full list of detected CDR1 identification and sequences, includes read name, related V genes, CDR1 sequences.
+cdr2.tsv                                A full list of detected CDR2 identification and sequences, includes read name, related V genes, CDR2 sequences.
+cdr3.tsv                                A full list of detected CDR3 identification and sequences, includes read name, related V genes, CDR3 sequences.
 blastout.txt                            Results of candidate reads aligned with IMGT database.
 raw_gene.txt                            A list of VJC gene raw signals after blast.
 raw_dgene.txt                           A list of D gene raw signals after blast
 shm_per_clone.tsv                       list mutation number and fractions in each clonotype in different regions.
-shm_report.txt                          Mutation summary report.
+shm_report.tsv                          Mutation summary report.
 vdjcraft.subclones_tree.tsv             Table generated for lineage tree.
 Other files                             Intermediate files during detection.
 (temp_folder/                           Intermediate bam files during raw signal detection. Removed by default.)
