@@ -91,11 +91,19 @@ else:
 if args.database:
     # -R takes a blastn database prefix built with
     # 'makeblastdb -in custom.fa -dbtype nucl -out custom'
-    IMGT_ref = os.path.splitext(args.database)[0] if args.database.endswith('.fa') else args.database
+    db = args.database
+    IMGT_ref = os.path.splitext(db)[0] if db.endswith(('.fa', '.fasta', '.fna')) else db
 
 print("VDJcraft is running")
 
 output_folder = args.outs
+# The output folder is wiped on every run; refuse paths whose removal would take the
+# working directory, the home directory or the tool itself with it.
+_out = os.path.realpath(output_folder)
+_protected = {os.path.realpath(p) for p in (os.getcwd(), os.path.expanduser("~"), script_dir, "/")}
+if _out in _protected or any(p.startswith(_out + os.sep) for p in _protected):
+    parser.error(f"-o/--outs {output_folder!r} would delete the working directory, the home "
+                 f"directory or the VDJcraft install; choose a dedicated output folder")
 if os.path.exists(output_folder):
     print(f"removing existing output folder {output_folder}")
     shutil.rmtree(output_folder)
@@ -115,7 +123,7 @@ if args.bam:
     samtools_bam_file = args.bam
 else:
     if args.ontfq:
-        minimap2_cmd = ['minimap2', '-t 8', '-ax', 'splice', args.ref, ont_file]
+        minimap2_cmd = ['minimap2', '-t', '8', '-ax', 'splice', args.ref, ont_file]
     else:
         minimap2_cmd = ['minimap2', '-ax', 'splice:hq', '-uf', args.ref, in_file]
 #minimap2_cmd = ['minimap2', '-t 8', '-ax', 'splice:hq', '-uf', '/data/scratch/klhu0502/raw_data/GRCh38_full_analysis_set_plus_decoy_hla.fa', in_file]
@@ -160,7 +168,7 @@ cut_proc = subprocess.run(cut_cmd, input=samtools_proc_view.stdout, stdout=subpr
 columns = ['Query', 'chr', 'position']
 pos_df = pd.read_csv(io.StringIO(cut_proc.stdout.decode()), sep='\t', header=None, names=columns)
 
-table ='table.csv'
+table ='table.tsv'
 tablefile=generate_output_file(table)
 with open (tablefile, 'w') as c:
     pos_df.to_csv(c, sep='\t', index=False, na_rep='NA')
@@ -230,7 +238,7 @@ blastn_cmd = ['blastn','-query',file_candidate,'-db',IMGT_ref, '-dust','no','-ou
 subprocess.run(blastn_cmd, stderr=subprocess.DEVNULL, check=True)
 
 
-output_file = "raw_gene.txt"
+output_file = "raw_gene.tsv"
 raw=generate_output_file(output_file)
 if os.path.exists(raw):
     os.remove(raw)
@@ -238,18 +246,18 @@ if os.path.exists(raw):
 with open(file_blast, 'r') as f:
     script.blastfmt(f,raw)
 
-f.close()
-
-addline='addline.csv'
+addline='addline.tsv'
 add_line=generate_output_file(addline)
-vdjout="vdjout.csv"
+vdjout="vdjout.tsv"
 vdjc_out=generate_output_file(vdjout)
-vjfile="vjtemp.csv"
+vjfile="vjtemp.tsv"
 vjtemp=generate_output_file(vjfile)
-vgene="vgene.csv"
+vgene="vgene.tsv"
 vgene_temp=generate_output_file(vgene)
+vjc_alt = generate_output_file("vjc_alt.tsv")
 VJIdent = args.VJIdent
-high_confident.top_extract(raw,add_line,vdjc_out,vjtemp,vgene_temp,VJIdent,args.score)
+high_confident.top_extract(raw,add_line,vdjc_out,vjtemp,vgene_temp,VJIdent,args.score,
+                           output_alt=vjc_alt)
 
 
 dseq_file ='dgene_candidate.fa'
@@ -260,27 +268,34 @@ file_blastd=generate_output_file(blastoutd)
 if os.path.exists(file_blastd):
    os.remove(file_blastd)
 
-with open(vjtemp,'r') as vj:
-    bed_vj=pd.read_csv(vjtemp, sep='\t', header=0)
-    bed_vj['dstart'] = bed_vj.apply(lambda row: row['v_queryend']-20 if row['strand'] == 'Plus/Plus' else row['j_queryend']-20, axis=1)
-    bed_vj['dend'] = bed_vj.apply(lambda row: row['j_querystart']+20 if row['strand'] == 'Plus/Plus' else row['v_querystart']+20, axis=1)
-    extracted_sequences = D_extract.extract_sequences(file_path, bed_vj, file_dseq)
-    blastn_d = ['blastn','-query',file_dseq,'-db',IMGT_D, '-word_size','7','-evalue','0.05','-out',file_blastd]
-    subprocess.run(blastn_d, stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL, check=True)
+bed_vj = pd.read_csv(vjtemp, sep='\t', header=0)
+bed_vj['dstart'] = bed_vj.apply(lambda row: row['v_queryend']-20 if row['strand'] == 'Plus/Plus' else row['j_queryend']-20, axis=1)
+bed_vj['dend'] = bed_vj.apply(lambda row: row['j_querystart']+20 if row['strand'] == 'Plus/Plus' else row['v_querystart']+20, axis=1)
+D_extract.extract_sequences(file_path, bed_vj, file_dseq)
+blastn_d = ['blastn','-query',file_dseq,'-db',IMGT_D, '-word_size','7','-evalue','0.05','-out',file_blastd]
+subprocess.run(blastn_d, stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL, check=True)
 
-vj.close()
+# D genes allowed per read, from its V/J locus: IGH -> IGHD, TRB -> TRBD, TRD -> TRDD,
+# IGK/IGL/TRA/TRG -> none. A read can appear more than once (supplementary records),
+# so the union over its records is kept here and each row is re-checked after the merge.
+d_allowed = {}
+for q, v, j in bed_vj[['Query', 'v_gene', 'j_gene']].itertuples(index=False):
+    prefix = D_extract.d_locus_for(v, j)
+    if prefix:
+        d_allowed.setdefault(q, set()).add(prefix)
 
-output_filename = "raw_dgene.txt"
+output_filename = "raw_dgene.tsv"
 rawd=generate_output_file(output_filename)
 
 
 with open(file_blastd, 'r') as d:
     script.blastfmt(d,rawd)
 
-dout="top_dgene.csv"
+dout="top_dgene.tsv"
 d_out=generate_output_file(dout)
+d_alt = generate_output_file("dgene_alt.tsv")
 DIdent = args.DIdent
-D_extract.top_extract(rawd,d_out,DIdent)
+D_extract.top_extract(rawd,d_out,DIdent,output_alt=d_alt,allowed=d_allowed)
 
 def select_best_vdj(df, cols):
     return df.dropna(subset=['Query']).loc[
@@ -290,22 +305,54 @@ def select_best_vdj(df, cols):
     ]
 
 
-orig_vdj = "vdjc_original.csv"
+def attach_alt(df, alt_path):
+    """Add the alt_* columns of a *_alt.tsv to the table it was written alongside.
+    Both files get one row per query block in the same order, so rows pair up by
+    position (a Query-only join would cross duplicate records of the same read)."""
+    alt = pd.read_csv(alt_path, sep='\t', header=0, dtype=str)   # 'NA' (no alternative) -> '.'
+    alt['Query'] = alt['Query'].astype(str)
+    alt_cols = [c for c in alt.columns if c != 'Query']
+    if len(alt) == len(df) and (alt['Query'].values == df['Query'].astype(str).values).all():
+        return pd.concat([df.reset_index(drop=True), alt[alt_cols]], axis=1)
+    alt = alt.drop_duplicates('Query')
+    return pd.merge(df, alt, on='Query', how='left')
+
+
+def normalize_gene_columns(df, cols=('v_gene', 'd_gene', 'j_gene', 'c_gene',
+                                     'alt_v', 'alt_d', 'alt_j')):
+    """IMGT allele names (IGHV1-2*01) in every gene column present."""
+    for c in cols:
+        if c in df.columns:
+            df[c] = df[c].map(script.normalize_gene)
+    return df
+
+
+def write_tsv(df, path, na_rep='.'):
+    normalize_gene_columns(df).to_csv(path, sep='\t', index=False, na_rep=na_rep)
+
+
+orig_vdj = "vdjc_original.tsv"
 mergevdjc= generate_output_file(orig_vdj)
 
-with open(vdjc_out,'r') as vjc, open(d_out,'r') as d:
-    df_vjc = pd.read_csv(vjc, sep='\t', header=0)
-    df_d = pd.read_csv(d, sep='\t', header=0)
-    cols = ['v_gene', 'j_gene', 'c_gene']
-    df_vjc = select_best_vdj(df_vjc, cols)
-    merge_vdjc = pd.merge(df_vjc, df_d, on = 'Query', how='left')
-    merge_vdjc = merge_vdjc[['v_gene','d_gene','j_gene','c_gene','v_seq','d_seq','j_seq','Query']]
-    merge_vdjc['d_gene'] = merge_vdjc['d_gene'].astype(object)
-    merge_vdjc.loc[merge_vdjc['v_gene'].str.contains(r'IGKV|IGLV|TRAV|TRGV', na=False),'d_gene'] = '.'
-    merge_vdjc.to_csv(mergevdjc, sep='\t', index=False, na_rep='.')
-
-vjc.close()
-d.close()
+df_vjc = attach_alt(pd.read_csv(vdjc_out, sep='\t', header=0), vjc_alt)
+df_d = attach_alt(pd.read_csv(d_out, sep='\t', header=0), d_alt)
+# one D call per read: prefer a record that has a D gene
+df_d = (df_d.assign(_no_d=df_d['d_gene'].isna())
+            .sort_values('_no_d', kind='stable')
+            .drop_duplicates('Query')
+            .drop(columns='_no_d'))
+df_vjc = select_best_vdj(df_vjc, ['v_gene', 'j_gene', 'c_gene'])
+# left join of the V/J/C calls (with alt_v, alt_j) and the D calls (with alt_d) by Query
+merge_vdjc = pd.merge(df_vjc, df_d, on='Query', how='left')
+merge_vdjc = merge_vdjc[['v_gene','d_gene','j_gene','c_gene','v_seq','d_seq','j_seq','Query',
+                         'alt_v','alt_d','alt_j']]
+for c in ('d_gene', 'd_seq', 'alt_d'):
+    merge_vdjc[c] = merge_vdjc[c].astype(object)
+# a D gene must belong to the read's own locus (no IGHD on a TRBV read, no D at all on
+# IGK/IGL/TRA/TRG reads)
+bad_d = ~merge_vdjc.apply(lambda r: D_extract.d_matches_locus(r['d_gene'], r['v_gene'], r['j_gene']), axis=1)
+merge_vdjc.loc[bad_d, ['d_gene', 'd_seq', 'alt_d']] = '.'
+write_tsv(merge_vdjc, mergevdjc)
 
 
 
@@ -345,7 +392,12 @@ cdr3_file = "cdr3.tsv"
 cdr3_bed = "cdr3.bed"
 cdr3_temp = generate_output_file(cdr3_file)
 bed_temp = generate_output_file(cdr3_bed)
-cdr3_df = cdr3.cdr3_extract(vjtemp, file_path, bed_temp, cdr3_temp)
+cdr3_df = cdr3.cdr3_extract(vjtemp, file_path, bed_temp, cdr3_temp,
+                            germline=IMGT_gapped)
+# vdj_cand.fa (raw samtools FASTA) was only needed for D and CDR3 extraction;
+# vdj_candidate.fa, the same reads without empty records, is kept
+if os.path.exists(file_path):
+    os.remove(file_path)
 
 cdr_slim = cdr3_df[['Query', 'cdr_ntseq', 'cdr_aa']].rename(
     columns={'cdr_ntseq': 'cdr_sequence', 'cdr_aa': 'aa_sequence'})
@@ -357,7 +409,7 @@ if args.corr:
     correct_vdjc = generate_output_file("vdjc_corrected.tsv")
     df_vdjc = pd.read_csv(mergevdjc, sep='\t', header=0)
     pos_vdjc = pd.merge(cdr_slim, df_vdjc, on='Query', how='left')
-    pos_vdjc.to_csv(corr_input, sep='\t', index=False, na_rep='.')
+    write_tsv(pos_vdjc, corr_input)
 
     # run_clone_correction reads a TSV path and writes the corrected table,
     # the clone consensus FASTA and a QC report itself.
@@ -381,53 +433,29 @@ final_clono = generate_output_file(vdj_clono)
 cols = ['v_gene', 'd_gene', 'j_gene', 'c_gene']
 df_final = select_best_vdj(df_allvdj, cols)
 df_final = df_final[['Query', 'v_gene', 'd_gene', 'j_gene', 'c_gene', 'cdr_sequence','aa_sequence']]
-# Replace "_" with "*" in all gene names
-gene_cols = ['v_gene', 'd_gene', 'j_gene']
-df_final[gene_cols] = df_final[gene_cols].apply(
-    lambda col: col.str.replace('_', '*', regex=False))
+df_final = normalize_gene_columns(df_final.copy())
 df_final[['cdr_sequence','aa_sequence']] = df_final[['cdr_sequence','aa_sequence']].fillna('out_of_frame')
 result_df = add_count_column(df_final)
 df_final.to_csv(final_vdjc, sep='\t', index=False, na_rep='out_of_frame')
 result_df.to_csv(final_clono, sep='\t', index=False, na_rep='out_of_frame')
 
 
-cdr1 = "cdr1.csv"
-cdr1_temp = generate_output_file(cdr1)
-cdr2 = "cdr2.csv"
-cdr2_temp = generate_output_file(cdr2)
-dfcdr2_temp = "dfcdr2_temp.csv"
-dfcdr2 = generate_output_file(dfcdr2_temp)
-with open(vgene_temp,'r') as cd:
-    df_v = pd.read_csv(cd, sep='\t', header=0)
-    cdr1 = cdr1_cdr2.extract_cdr1_sequence(df_v)
-    cdr1.to_csv(cdr1_temp, sep='\t', index=False, na_rep='out_of_frame')
-    df2=pd.read_csv(CDR2_consensus, sep='\t',header=0)
-    #*mergecdr2 = pd.merge(merge_vdjc, df2, on = 'v_gene')
-    df_v['v_gene'] = df_v['v_gene'].str.replace(r'_.*', '', regex=True)
-    df_cdr2 = pd.merge(df_v, df2, on = 'v_gene', how='inner')
-    df_cdr2.to_csv(dfcdr2, sep='\t', index=False, na_rep='out_of_frame')
-    if df_cdr2.empty:
-        print("Merge resulted in an empty DataFrame. Skipping CDR2 extraction.")
-    else:
-    # Extract CDR2 if the DataFrame is not empty
-        cdr2 = cdr1_cdr2.cdr2_extract(df_cdr2, 'v_gene', 'strand', 'v_seq', 'cdr2seq', 'cdr2_rev', 'Query')
-        cdr2.to_csv(cdr2_temp, sep='\t', index=False, na_rep='out_of_frame')
-
-
-#Add function for potential novel events for Somatic hypermutation.
-#def SHM_event(df, sort_by_count=True):
-#    cols = ['Gene', 'queryseq']
-
-#    grouped = df.groupby(cols).size().reset_index(name='count')
-
-#    reordered_cols = ['count'] + cols
-#    grouped = grouped[reordered_cols]
-
-#    if sort_by_count:
-#        grouped = grouped.sort_values(by='count', ascending=False).reset_index(drop=True)
-
-#    return grouped
-
+cdr1_temp = generate_output_file("cdr1.tsv")
+cdr2_temp = generate_output_file("cdr2.tsv")
+dfcdr2 = generate_output_file("dfcdr2_temp.tsv")
+df_v = pd.read_csv(vgene_temp, sep='\t', header=0)
+cdr1_df = cdr1_cdr2.extract_cdr1_sequence(df_v)
+write_tsv(cdr1_df, cdr1_temp, na_rep='out_of_frame')
+df2 = pd.read_csv(CDR2_consensus, sep='\t', header=0)
+# CDR2 consensus is per gene: drop the allele (IGHV1-2*01 -> IGHV1-2)
+df_v['v_gene'] = df_v['v_gene'].str.replace(r'[*_].*', '', regex=True)
+df_cdr2 = pd.merge(df_v, df2, on='v_gene', how='inner')
+df_cdr2.to_csv(dfcdr2, sep='\t', index=False, na_rep='out_of_frame')
+if df_cdr2.empty:
+    print("Merge resulted in an empty DataFrame. Skipping CDR2 extraction.")
+else:
+    cdr2_df = cdr1_cdr2.cdr2_extract(df_cdr2, 'v_gene', 'strand', 'v_seq', 'cdr2seq', 'cdr2_rev', 'Query')
+    cdr2_df.to_csv(cdr2_temp, sep='\t', index=False, na_rep='out_of_frame')
 
 
 if args.shm or args.lineage:

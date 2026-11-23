@@ -38,7 +38,8 @@ def rc(s):
     return s.translate(COMP)[::-1]
 
 def gene_of(allele):
-    return re.sub(r"_\d+$", "", allele)
+    """'IGHV1-2*01' (or legacy 'IGHV1-2_01') -> 'IGHV1-2'."""
+    return re.sub(r"[*_]\d+$", "", allele)
 
 def align(ref, read):
  

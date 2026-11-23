@@ -1,6 +1,47 @@
 import math
 import os
 
+# D segments exist only in the IGH, TRB and TRD loci. A read's D call must come from
+# the same locus as its V (or J) gene, so a TRBV read can never get an IGHD gene.
+_V_TO_D = {'IGHV': 'IGHD', 'TRBV': 'TRBD', 'TRDV': 'TRDD'}
+_J_TO_D = {'IGHJ': 'IGHD', 'TRBJ': 'TRBD', 'TRDJ': 'TRDD'}
+NO_D_V = ('IGKV', 'IGLV', 'TRAV', 'TRGV')
+
+
+def _clean(name):
+    if not isinstance(name, str):
+        return ''
+    name = name.strip().upper()
+    return '' if name in ('', '.', 'NA', 'NAN', 'NONE') else name
+
+
+def d_locus_for(v_gene, j_gene=None):
+    """D-gene prefix ('IGHD', 'TRBD', 'TRDD') allowed for a V/J call, or None when the
+    read's locus has no D segment (IGK, IGL, TRA, TRG) or the locus is unknown.
+
+    V decides. TRAV/DV genes (e.g. TRAV14-DV4, TRAV14/DV4) are used by both TRA and
+    TRD rearrangements, so for those the J gene decides; without V the J gene decides.
+    """
+    v, j = _clean(v_gene), _clean(j_gene)
+    j_locus = _J_TO_D.get(j[:4]) if j else None
+    if v:
+        if v.startswith('TRAV') and 'DV' in v:
+            return 'TRDD' if j_locus == 'TRDD' else None
+        if v[:4] in _V_TO_D:
+            return _V_TO_D[v[:4]]
+        if v.startswith(NO_D_V):
+            return None
+    return j_locus
+
+
+def d_matches_locus(d_gene, v_gene, j_gene=None):
+    """True when d_gene is compatible with the read's V/J locus."""
+    d = _clean(d_gene)
+    if not d:
+        return True
+    prefix = d_locus_for(v_gene, j_gene)
+    return prefix is not None and d.startswith(prefix)
+
 def extract_sequences(fasta_file, queries_df, dseq_file):
     queries = {}
     for _, row in queries_df.iterrows():
@@ -75,9 +116,12 @@ def find_alt(max_line, candidates):
     return ','.join(alts) if alts else 'NA'
 
 
-def top_extract(input_file,output_file, cutoff, output_alt=None):
+def top_extract(input_file,output_file, cutoff, output_alt=None, allowed=None):
+    """Best D hit per query. allowed maps Query -> set of permitted D prefixes
+    (see d_locus_for); when given, hits from any other locus are ignored for the
+    top call and the alternative list, and a query absent from it gets no D."""
     if output_alt is None:
-        output_alt = os.path.splitext(output_file)[0] + '_alt.txt'
+        output_alt = os.path.splitext(output_file)[0] + '_alt.tsv'
 
     current_query = None
     d_max_line = None
@@ -108,6 +152,9 @@ def top_extract(input_file,output_file, cutoff, output_alt=None):
                     d_max_line = None
                     d_lines = []
 
+                if group_key == 'D' and allowed is not None and \
+                        not any(gene_name.startswith(p) for p in allowed.get(Query, ())):
+                    group_key = None
                 if group_key == 'D':
                     d_line = (Query,gene_name,score,group_key,seq,processed_line,identpct,length)
                     d_lines.append(d_line)

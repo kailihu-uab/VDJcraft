@@ -50,65 +50,51 @@ def extract_cdr1_sequence(df):
 
         result.append([query, strand, v_gene, cdr1_sequence])
 
-    result_df = pd.DataFrame(result, columns=['query', 'strand', 'v_gene', 'cdr1_sequence'])
+    result_df = pd.DataFrame(result, columns=['Query', 'strand', 'v_gene', 'cdr1_sequence'])
     result_df['cdr1_sequence'] = result_df['cdr1_sequence'].replace('', 'out of frame')
 #    result_df = result_df[result_df['cdr1_sequence'] != '']
     return result_df
 
 
-def cdr2_extract(df, column1, column2, column3,column4,column5,column6):
-    cdr2=''
-    cdr2rows = []
-    dfcdr2 = pd.DataFrame()
-    for index, row in df.iterrows():
+def cdr2_extract(df, column1, column2, column3, column4, column5, column6):
+    """CDR2 per read: locate the gene's consensus CDR2 (column4 forward, column5
+    reverse complement) in the V sequence; fall back to a fixed offset from the
+    conserved TRP (Plus/Plus) or its reverse complement CCA (Plus/Minus).
 
-        val1 = str(row[column1])
-        val2 = str(row[column2])
-        val3 = str(row[column3])
-        val4 = str(row[column4])
-        val5 = str(row[column5])
-        val6 = str(row[column6])
+    column1 v_gene, column2 strand, column3 v_seq, column6 Query.
+    """
+    rows = []
+    for _, row in df.iterrows():
+        v_gene = str(row[column1])
+        strand = str(row[column2])
+        v_seq = str(row[column3])
+        cdr2 = 'NA'
 
-        if val2 == 'Plus/Plus':
-            start_index1 = val3[150:180].find(val4)
-            a=len(val4)
-            if start_index1 != -1:
-                cdr2 = (val3[start_index1+150:start_index1+150+a])
+        if strand == 'Plus/Plus':
+            motif = str(row[column4])
+            hit = v_seq[150:180].find(motif)
+            if hit != -1:
+                cdr2 = v_seq[hit + 150:hit + 150 + len(motif)]
             else:
-                start_range = range(100, 121)
-                for i in start_range:
-                    if isinstance(val3, str) and val3[i:i + 3] == 'TGG':
-                        start_index = i+45
-                        a=len(val4)
-                        cdr2 = (val3[start_index:start_index+a])
+                for i in range(100, 121):
+                    if v_seq[i:i + 3] == 'TGG':
+                        start = i + 45
+                        cdr2 = v_seq[start:start + len(motif)]
                         break
-                else:
-                    cdr2 = 'NA'
-            if not hasattr(val1, '__iter__'):
-                val1 = [val1]
-            if not hasattr(cdr2, '__iter__'):
-                cdr2 = [cdr2]
-        if val2 == 'Plus/Minus':
-            start_index1 = val3[120:180].find(val5)
-            a=len(val5)
-            if start_index1 != -1:
-                cdr2 = (val3[start_index1+120:start_index1+120+a])
+        elif strand == 'Plus/Minus':
+            motif = str(row[column5])
+            hit = v_seq[120:180].find(motif)
+            if hit != -1:
+                cdr2 = v_seq[hit + 120:hit + 120 + len(motif)]
             else:
-                end_range = range(len(val3) - 120, len(val3) - 100)
-                for i in end_range:
-                    if isinstance(val3, str) and val3[i:i + 3] == 'CCA':
-                        end_index = i-42
-                        a=len(val5)
-                        cdr2 = (val3[end_index-a:end_index])
+                for i in range(len(v_seq) - 120, len(v_seq) - 100):
+                    if v_seq[i:i + 3] == 'CCA':
+                        end = i - 42
+                        cdr2 = v_seq[max(end - len(motif), 0):end]
                         break
-                else:
-                    cdr2 = 'NA'
-            if not hasattr(val1, '__iter__'):
-                val1 = [val1]
-            if not hasattr(cdr2, '__iter__'):
-                cdr2 = [cdr2]
-            cdr2 = {'Query': val6, 'v_gene': val1, 'cdr2': cdr2}
-            cdr2rows.append(cdr2)
-            dfcdr2 = pd.DataFrame(cdr2rows)
-    return dfcdr2
+        else:
+            continue
 
+        rows.append({'Query': str(row[column6]), 'v_gene': v_gene, 'strand': strand,
+                     'cdr2': cdr2 or 'NA'})
+    return pd.DataFrame(rows, columns=['Query', 'v_gene', 'strand', 'cdr2'])

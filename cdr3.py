@@ -1,134 +1,23 @@
 #!/usr/bin/env python3
-"""
-CDR3 extraction from long reads, anchored on V/J alignment coordinates.
 
-v6 is v5's algorithm packaged as an importable library.  The filename matters:
-"cdr3_v6.py" cannot be imported at all, because dots are module separators
-in Python, so `from cdr3.new.v5 import ...` is a syntax error and the only way
-to reach the code was to run the file.  This module is named cdr3_v6.py, which
-is a legal identifier, so it can simply be imported.
 
-Importing has no side effects -- nothing runs until you call extract_cdr3().
-
-What changed relative to v4
----------------------------
-v4 motif-scanned the *entire* read (median ~1 kb, up to 5.6 kb) in all three
-frames and, on ties, preferred whatever candidate was closest to 15 aa.  On
-kappa reads -- where the true CDR3-IMGT is 9 aa -- that tiebreak actively
-selects spurious distal hits, and nothing rejected junctions containing stop
-codons.
-
-v5 keeps the same motif logic but anchors it to the V/J alignment coordinates
-that are already present in the annotation table:
-
-  * The conserved Cys104 codon starts ~23 nt before the V alignment 3' end
-    (486/838 reads exactly 23, essentially all within 9-27).
-  * The J motif [WF]G.G starts ~7 nt into the J alignment (540/826 exactly 7).
-
-Candidates are enumerated inside those windows, required to share a reading
-frame, required to be stop-free, and then *scored* -- motif quality, positional
-agreement with the alignment, and a weak locus-aware length prior.  Windows are
-progressively widened only when the tight pass finds nothing, so detection rate
-goes up without letting the loose passes outvote a well-anchored call.
-
-Also fixed / added
-------------------
-  * BED coordinates were emitted in reverse-complemented space for Plus/Minus
-    rows, so every minus-strand interval pointed at the wrong place in the
-    original FASTA.  Now converted back to query coordinates, BED6, +/- strand.
-  * Rows with an unknown strand (v_gene = NA) were dropped outright; they still
-    carry J coordinates, so both orientations are now tried and scored.
-  * Rows with j_gene = NA are handled V-anchored instead of falling back to a
-    blind global scan.
-  * Junctions with a stop codon or a frameshift are no longer translated as
-    if they were productive; they are reported with frame_status set and
-    productive = False, so nucleotide-level clonotyping keeps them and
-    amino-acid analyses can filter them out.
-  * Length prior is locus-aware (IGK 9, IGH 15, ...) and weighted low enough
-    that it only breaks ties.
-  * Read IDs are not unique in the FASTA (57666 records under 57401 IDs).
-    A plain id -> sequence dict keeps whichever copy came last; when that is
-    the shorter copy, the row's coordinates point past its end and the read
-    becomes uncallable.  Every copy is now kept and the one matching the
-    coordinates is chosen -- worth 18 of 998 rows on the test set.
-  * Only the sequences named in the table are held in memory.
-
-CDR3 vs JUNCTION
-----------------
-cdr_ntseq / cdr_aa are CDR3-IMGT: the anchors are EXCLUDED (IMGT 105-117).
-junction_ntseq / junction_aa are the JUNCTION: anchors INCLUDED (104-118), so
-junction_aa == "C" + cdr_aa + "W"/"F" for every productive call.
-
-Measured on vjtemp.test.csv (998 rows, IGK), scoring a call correct only if
-its reported CDR3 really does sit between a Y-x-C and a [WF]G-x-G in the read:
-
-    v4   929 calls, 865 correct (93.1%);  BED interval wrong on 563 of them
-    v5   927 calls, 890 correct (96.0%);  BED interval correct on all 927
-         of which confidence == "high": 880 calls, 880 correct (100.0%)
-
-Of the 71 rows v5 leaves uncalled, none has a usable canonical anchor pair:
-43 have no V alignment at all (J-only / germline reads, no junction to call),
-13 have a Y-x-C but no [WF]G-x-G anywhere in the read, 8 have neither gene
-assigned, and 7 have both motifs but never in frame and stop-free.
-
-Output columns (v4 columns kept first, in order, for backward compatibility):
-    Query, cdr_ntseq, cdr_aa, strand, frame, search_method,
-    locus, v_gene, j_gene, cdr3_len, frame_status, productive,
-    junction_aa, junction_ntseq, score, confidence, start_motif, end_motif,
-    cdr_start, cdr_end            <- query coordinates, 0-based half-open
-
-Filter on confidence == "high" for a precision-oriented set.
-
-Usage from your own pipeline
-----------------------------
-    from cdr3_v6 import extract_cdr3
-
-    # returns a DataFrame; writes files only if you name them
-    calls = extract_cdr3("vjtemp.csv", "vdj_candidate.fa")
-
-    calls = extract_cdr3(
-        table="vjtemp.csv",              # path OR an in-memory DataFrame
-        fasta="vdj_candidate.fa",        # path OR {id: seq} / {id: [seq, ...]}
-        out_tsv="cdr3.tsv",              # omit to skip writing
-        out_bed="cdr3.bed",              # omit to skip writing
-        verbose=True,                    # progress to stderr; default quiet
-    )
-
-    good = calls[calls.confidence.eq("high") & calls.productive]
-    print(calls.attrs["stats"])          # per-category counts
-
-Wiring it into an existing main file as a flag:
-
-    parser.add_argument("--cdr3", action="store_true")
-    ...
-    if args.cdr3:
-        extract_cdr3(table=args.table, fasta=args.fasta,
-                     out_tsv=args.out_cdr3, out_bed=args.out_bed,
-                     verbose=True)
-
-Standalone, unchanged:
-    python cdr3_v6.py -t vjtemp.csv -f vdj_candidate.fa -o cdr3.tsv -b cdr3.bed
-
-v5's entry point still works: cdr3_extract(df=..., fasta_file=...,
-output_bed=..., output_cdr3=...) is kept as a thin alias.
-"""
-
-__all__ = ["extract_cdr3", "cdr3_extract", "read_fasta", "select_record"]
+__all__ = ["extract_cdr3", "cdr3_extract", "read_fasta", "select_record",
+           "GermlineRef"]
 
 import argparse
+import glob
 import math
+import os
+import re
 import sys
 from collections import Counter
 
 import pandas as pd
+from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
 
-# ============================================================
-# Locus-specific expectations
-# ============================================================
 
-# Conserved residue closing CDR3-IMGT (position 118).
 LOCUS_END_RESIDUE = {
     "IGH": "W",
     "IGK": "F",
@@ -139,8 +28,7 @@ LOCUS_END_RESIDUE = {
     "TRD": "F",
 }
 
-# Typical CDR3-IMGT length in aa (C and W/F excluded).  Used only as a weak
-# tiebreak -- never strong enough to override a coordinate-anchored call.
+
 LOCUS_EXPECTED_LEN = {
     "IGH": 15,
     "IGK": 9,
@@ -153,12 +41,7 @@ LOCUS_EXPECTED_LEN = {
 
 DEFAULT_EXPECTED_LEN = 12
 
-# FR4 consensus, as offsets in nt from the position-118 anchor codon.
-# Canonical FR4 is [WF]118 G119 x120 G121 T122 L123 V124 T125 ...  Requiring
-# the single T122 rejects reads whose J carries one substitution there --
-# WGQG(I)LVT and WGQG(S)LVT are ordinary IGHJ with a point change, and on the
-# reference FASTA that cost ~1000 genuine AR/AK heavy-chain reads.  Counting
-# agreement across four positions keeps the specificity without the brittleness.
+
 FR4_CONSENSUS = (
     (12, "TA"),        # 122
     (15, "LMKQTR"),    # 123
@@ -168,14 +51,9 @@ FR4_CONSENSUS = (
 
 FR4_MIN_SUPPORT = 2
 
-# Measured on the reference set: the position-118 codon starts this far into
-# the J alignment (540/826 reads exactly 7).
 EXPECTED_J_OFFSET = 7
 
-# qc values.  This axis records how much we trust the *extraction*; the
-# separate frame_status column records the *biology* (productive / stop /
-# out of frame).  A junction can be biologically non-productive and still be
-# confidently located, which is why the two are kept apart.
+
 QC_PASS = "pass"
 QC_STOP = "stop_codon_present"
 QC_LOW = "low_qual"
@@ -191,29 +69,17 @@ def fr4_support(frames, p_j):
     return hits
 
 
-# Measured on the reference set: v_end - Cys_codon_start.
-EXPECTED_C_OFFSET = 23
+
+LOCUS_C_OFFSET = {
+    "IGH": 10,
+    "IGK": 23,
+    "IGL": 28,
+}
+
+EXPECTED_C_OFFSET = 15          # fallback when the locus is unknown
 C_OFFSET_SIGMA = 14.0
 
 
-# ============================================================
-# Search passes, tried in order until one yields a candidate
-#
-#   c_lo/c_hi : Cys codon start window, relative to the V alignment 3' end
-#   j_lo/j_hi : J motif codon start window, relative to the J alignment 5' end
-#   use_v/use_j : consult that coordinate at all (v_anchored deliberately
-#                 ignores a J coordinate that points somewhere implausible)
-#   requires  : which coordinates must be present for the pass to run
-#
-# The "v_anchored" pass exists because the J alignment is not always the J of
-# the rearrangement: on the reference set some reads align their J to a
-# germline J ~1 kb downstream of the V.  The V 3' end stays reliable, so that
-# pass keeps the Cys window and re-derives the J window from the Cys instead.
-#
-# "global" runs only when there is no positional evidence whatsoever.  Letting
-# it run whenever the windowed passes came up empty is precisely the v4
-# behaviour that wanders off to a distant [WF]G.G.
-# ============================================================
 
 SEARCH_PASSES = [
     dict(name="anchored",      use_v=True,  use_j=True,
@@ -222,35 +88,20 @@ SEARCH_PASSES = [
          c_lo=-90, c_hi=+30, j_lo=-45, j_hi=+150, requires="any"),
     dict(name="v_anchored",    use_v=True,  use_j=False,
          c_lo=-60, c_hi=+15, j_lo=-21, j_hi=+78,  requires="both"),
-    # A minority of rows carry V/J coordinates that do not agree with the
-    # read at all (their v_seq/j_seq do not occur in it).  Those need a
-    # whole-read scan, but an unrestricted one is what made v4 wander.  This
-    # pass therefore demands the full canonical signature on both sides --
-    # Y-x-C, [WF]G-x-G, and the FR4 threonine that follows it -- which is
-    # specific enough to survive a scan of several kb.
+
     dict(name="global_canonical", use_v=False, use_j=False,
          c_lo=0,   c_hi=0,   j_lo=0,   j_hi=0,    requires="always",
          canonical_only=True),
-    # Last resort: a junction that is clearly present but not productive.
-    # Roughly two thirds of rearrangements on the non-selected allele are
-    # out of frame, so a real dataset contains them; v4 translated them
-    # anyway, which is where its stop-codon-bearing CDR3s came from.  Both
-    # anchors must be canonical, and the call is flagged, never hidden.
+
     dict(name="rescue_nonproductive", use_v=True, use_j=True,
          c_lo=-48, c_hi=+9,  j_lo=-21, j_hi=+78,  requires="any", relaxed=True),
-    # Same last resort for reads with no coordinates at all.  The anchors here
-    # are still real motifs -- only the frame and stop-free requirements are
-    # relaxed -- so a stop-bearing or frameshifted junction gets reported and
-    # labelled rather than silently dropped.
+
     dict(name="global_relaxed", use_v=False, use_j=False,
          c_lo=0,   c_hi=0,   j_lo=0,   j_hi=0,    requires="always",
          canonical_only=True, relaxed=True),
 ]
 
 
-# ============================================================
-# Small helpers
-# ============================================================
 
 def locus_of(gene):
     """IGKV4-1_01 -> IGK.  Returns None if unrecognised."""
@@ -310,9 +161,6 @@ class Frames:
         return False
 
 
-# ============================================================
-# Anchor enumeration
-# ============================================================
 
 def find_cys(frames, lo, hi):
     """Codon starts of TGT/TGC within [lo, hi)."""
@@ -322,18 +170,7 @@ def find_cys(frames, lo, hi):
 
 
 def find_j_motifs(frames, lo, hi, allow_weak=False):
-    """Codon starts of a plausible J anchor within [lo, hi).
-
-    Returns (position, tier, motif_string).  Tiers, best first:
-        2  [WF] G x G   -- canonical
-        1  [WF] G x ?   or  [WF] ? x G   -- one G lost to a substitution
-        0  [WF]         -- bare aromatic, no glycine at all
-
-    [WF]G-x-G is one of the most conserved motifs in the J-REGION.  A bare
-    aromatic with neither glycine is not evidence of a J anchor -- on the
-    reference set those hits were uniformly spurious (FLCC, WKSN, WRSN ...) --
-    so tier 0 is dropped unless `allow_weak` is set.
-    """
+    
     lo = max(0, lo)
     hi = min(hi, frames.length - 2)
     hits = []
@@ -349,7 +186,6 @@ def find_j_motifs(frames, lo, hi, allow_weak=False):
 
         motif = "".join(x if x else "?" for x in (a0, a1, a2, a3))
 
-        # A stop codon inside the anchor means the frame is wrong.
         if "*" in motif:
             continue
 
@@ -367,9 +203,6 @@ def find_j_motifs(frames, lo, hi, allow_weak=False):
     return hits
 
 
-# ============================================================
-# Scoring
-# ============================================================
 
 def anchors_canonical(cand):
     """Both anchors carry the full signature: Y-x-C and [WF]G-x-G."""
@@ -382,17 +215,17 @@ def anchors_canonical(cand):
 
 
 def is_canonical(cand):
-    """Canonical anchors *and* a clean productive reading frame."""
+
     return cand["productive"] and anchors_canonical(cand)
 
 
 def rank_key(cand):
-    """Order candidates: anchor quality, then productivity, then score."""
+
     return (anchors_canonical(cand), cand["productive"], cand["score"])
 
 def score_candidate(frames, p_c, p_j, j_tier, end_residue, expected_len,
-                    v_end, j_start, j_end):
-    """Higher is better.  Returns (score, start_motif)."""
+                    v_end, j_start, j_end, c_offset=EXPECTED_C_OFFSET):
+
     score = 0.0
 
     # --- start motif context: the FR3 signature is Y-x-C ------------------
@@ -402,7 +235,7 @@ def score_candidate(frames, p_c, p_j, j_tier, end_residue, expected_len,
 
     if m2 == "Y":
         score += 3.0
-        # AVYYC / YYC / YFC and friends
+   
         if m1 in ("Y", "F", "H", "V", "L", "C"):
             score += 0.7
     elif m2 in ("F", "H", "W"):
@@ -415,9 +248,6 @@ def score_candidate(frames, p_c, p_j, j_tier, end_residue, expected_len,
     # --- end motif --------------------------------------------------------
     a0 = frames.aa_at(p_j)
 
-    # end_residue is None when the locus could not be identified; W and F are
-    # then equally acceptable, and scoring them as "matched" keeps scores on
-    # the same scale as a known locus (the confidence cut-offs depend on it).
     matched = True if end_residue is None else (a0 == end_residue)
 
     if j_tier == 2:
@@ -427,27 +257,23 @@ def score_candidate(frames, p_c, p_j, j_tier, end_residue, expected_len,
     else:
         score += 0.4 if matched else 0.2
 
-    # canonical J continues ...G-x-G-T-x-[LV]
     if frames.aa_at(p_j + 12) in ("T", "A"):
         score += 0.5
 
-    # --- positional agreement with the alignments -------------------------
     if v_end is not None:
-        delta = (v_end - p_c) - EXPECTED_C_OFFSET
+        delta = (v_end - p_c) - c_offset
         score += 3.0 * math.exp(-((delta / C_OFFSET_SIGMA) ** 2))
 
     if j_start is not None:
-        # The [WF]G.G codon sits inside the J alignment, near its 5' end.
+
         if j_start - 9 <= p_j <= (j_end - 9 if j_end is not None else j_start + 90):
             score += 3.0
         else:
             score += max(0.0, 2.0 - abs(p_j - (j_start + 7)) / 20.0)
 
-    # --- weak length prior ------------------------------------------------
     n_aa = (p_j - p_c) // 3 - 1
     score -= 0.08 * abs(n_aa - expected_len)
 
-    # --- flanking frame sanity -------------------------------------------
     if frames.has_stop_between(max(0, p_c - 30), p_c):
         score -= 1.0
     if frames.has_stop_between(p_j, p_j + 15):
@@ -457,7 +283,7 @@ def score_candidate(frames, p_c, p_j, j_tier, end_residue, expected_len,
 
 
 def longest_homopolymer_runs(seq, min_run=3):
-    """(start, length) of every homopolymer run of at least min_run."""
+
     runs = []
     i = 0
     while i < len(seq):
@@ -471,25 +297,13 @@ def longest_homopolymer_runs(seq, min_run=3):
 
 
 def translate_frameshifted(frames, p_c, p_j):
-    """Translate a junction whose two anchors are not in the same frame.
-
-    A 1-2 nt indel (the usual CCS homopolymer error) leaves the 5' half
-    readable in the Cys frame and the 3' half readable in the J frame.  Rather
-    than truncate at the shift -- which throws the 3' half away -- each half is
-    translated in its own frame and the two are joined.
-
-    No bases are invented: cdr_ntseq stays the exact read sequence and the
-    skipped/overlapped nucleotides at the splice are reported in `repair`.
-
-    Returns (cdr_aa, repair_description, confident).
-    """
+ 
     start = p_c + 3
     region = frames.seq[start:p_j]
     shift = len(region) % 3
 
     runs = longest_homopolymer_runs(region)
 
-    # Splice at the end of the longest homopolymer -- the likeliest indel site.
     if runs:
         run_start, run_len = max(runs, key=lambda r: r[1])
         split = start + run_start + run_len
@@ -508,8 +322,6 @@ def translate_frameshifted(frames, p_c, p_j):
     if runs:
         repair += "_homopolymer"
 
-    # Confident only when the indel site is unambiguous, neither half carries a
-    # stop, and the J side still reads as real FR4.
     confident = (
         len(runs) == 1
         and "*" not in cdr_aa
@@ -520,30 +332,19 @@ def translate_frameshifted(frames, p_c, p_j):
 
 
 def rescue_by_position(frames, end_residue, v_end, j_start, j_end,
-                       min_len, max_len):
-    """Place CDR3 105-117 from IMGT offsets when the motif search found none.
-
-    Cys104 starts ~EXPECTED_C_OFFSET nt before the V alignment 3' end and the
-    position-118 codon ~EXPECTED_J_OFFSET nt into the J alignment.  When an
-    anchor motif is absent -- a somatically mutated FR3, a truncated or
-    divergent J -- the alignment coordinate still pins the boundary, so the
-    CDR3 can be delimited by position instead of by motif.
-
-    Everything returned here is flagged low_qual: a boundary placed by offset
-    is an estimate, and an error of one codon is entirely possible.
-    """
+                       min_len, max_len, c_offset=EXPECTED_C_OFFSET,
+                       expected_len=13):
+ 
     if v_end is None and j_start is None:
         return None
 
-    # Real anchors first; fall back to the positional estimate for whichever
-    # side has none.
     c_real = find_cys(frames, v_end - 60, v_end + 15) if v_end is not None else []
     j_real = (find_j_motifs(frames, j_start - 30, j_start + 90, allow_weak=True)
               if j_start is not None else [])
 
     c_opts = [(p, True) for p in c_real]
     if not c_opts and v_end is not None:
-        c_opts = [(v_end - EXPECTED_C_OFFSET, False)]
+        c_opts = [(v_end - c_offset, False)]   # v8: per-locus, was global 15
 
     j_opts = [(p, True, motif) for p, _tier, motif in j_real]
     if not j_opts and j_start is not None:
@@ -557,9 +358,6 @@ def rescue_by_position(frames, end_residue, v_end, j_start, j_end,
     for c_pos, c_is_real in c_opts:
         for j_pos, j_is_real, end_motif in j_opts:
 
-            # An inferred anchor has no frame of its own, so snap it onto the
-            # frame of the real one.  Work on copies -- mutating the loop
-            # variables would leak the adjustment into the next iteration.
             p_c, p_j = c_pos, j_pos
             if not c_is_real and j_is_real:
                 p_c -= (p_c - p_j) % 3
@@ -579,7 +377,7 @@ def rescue_by_position(frames, end_residue, v_end, j_start, j_end,
             cdr_aa = str(Seq(cdr_ntseq).translate())
 
             # Prefer real anchors, then a length close to the locus norm.
-            rank = (c_is_real + j_is_real, -abs(n_aa - 13))
+            rank = (c_is_real + j_is_real, -abs(n_aa - expected_len))
             if best is None or rank > best["rank"]:
                 best = {
                     "rank": rank,
@@ -618,13 +416,7 @@ def rescue_by_position(frames, end_residue, v_end, j_start, j_end,
 
 
 def qc_of(cand):
-    """pass / stop_codon_present / low_qual.
 
-    "pass" means the CDR3 was delimited by two intact anchors and read in a
-    clean frame -- not merely that it is in frame.  A call resting on a
-    degenerate anchor is low_qual even when it translates cleanly, because
-    those are exactly the calls that turn out wrong on audit.
-    """
     if cand["frame_status"] == "stop_codon" or "*" in cand["cdr_aa"]:
         return QC_STOP
     if cand.get("anchor_inferred") or not anchors_canonical(cand):
@@ -636,21 +428,11 @@ def qc_of(cand):
     return QC_LOW
 
 
-# ============================================================
-# Core search over one oriented sequence
-# ============================================================
 
 def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
-                    min_len, max_len, allow_weak=False):
-    """Best candidate for one orientation, or None.
+                    min_len, max_len, allow_weak=False,
+                    c_offset=EXPECTED_C_OFFSET):
 
-    With no V alignment there is no positional anchor for Cys104, and a window
-    derived from the J end alone is wide enough to catch an arbitrary upstream
-    cysteine.  On the reference set that produced 34 identical 21-mers on
-    germline J-only reads (v_gene = NA), which have no junction at all.  So
-    when the V coordinate is missing, only a canonical Y-x-C paired with a
-    canonical [WF]G-x-G is accepted.
-    """
     best = None
     have_v = v_end is not None
     have_j = j_start is not None
@@ -663,10 +445,6 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
         if requires == "both" and not (have_v and have_j):
             continue
 
-        # The non-productive rescue is a last resort -- but only against a
-        # result whose anchors are actually canonical.  Skipping it merely
-        # because *something* was found lets a junk call on degenerate anchors
-        # block the correct frameshifted junction behind it.
         if (
             pass_cfg.get("relaxed", False)
             and best is not None
@@ -683,8 +461,6 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
             c_lo, c_hi = 0, frames.length
             j_lo, j_hi = 0, frames.length
         else:
-            # Windows need an anchor to hang off; if the matching coordinate
-            # is missing or suppressed, derive it from the other end.
             if eff_v_end is not None:
                 c_lo = eff_v_end + pass_cfg["c_lo"]
                 c_hi = eff_v_end + pass_cfg["c_hi"]
@@ -712,13 +488,6 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
         if not motifs:
             continue
 
-        # If a canonical [WF]G-x-G is present in the window, it *is* the J
-        # anchor -- do not let a degenerate one elsewhere stand in for it.
-        # Without this, a read carrying a 1-nt indel (so the real FGQG is out
-        # of frame with the Cys) gets a longer in-frame call that reads
-        # straight through FR4, e.g. QQYYSTPGL -> QQYYSTPGLLARGPSWRSNI.  With
-        # it, no in-frame pair survives and the junction is reported honestly
-        # as out_of_frame.
         if any(tier == 2 for _, tier, _ in motifs):
             motifs = [m for m in motifs if m[1] == 2]
 
@@ -737,14 +506,11 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
                 has_stop = in_frame and frames.has_stop_between(p_c + 3, p_j)
 
                 if relaxed:
-                    # Only a canonical Y-x-C / [WF]G-x-G pair earns a
-                    # non-productive call.
                     if j_tier != 2 or frames.aa_at(p_c - 6) != "Y":
                         continue
                     if in_frame and not has_stop:
                         continue
                 else:
-                    # Same reading frame, and no stop inside the junction.
                     if not in_frame or has_stop:
                         continue
 
@@ -753,7 +519,6 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
                 ):
                     continue
 
-                # Full FR3 / FR4 signature, for scans with no positional prior.
                 if canonical_only:
                     t122 = frames.aa_at(p_j + 12)
                     if (
@@ -766,7 +531,7 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
 
                 score, start_motif = score_candidate(
                     frames, p_c, p_j, j_tier, end_residue, expected_len,
-                    eff_v_end, eff_j_start, eff_j_end,
+                    eff_v_end, eff_j_start, eff_j_end, c_offset,
                 )
 
                 nt_start = p_c + 3
@@ -774,9 +539,6 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
                 cdr_ntseq = frames.seq[nt_start:nt_end]
                 junction_ntseq = frames.seq[p_c:p_j + 3]
 
-                # An out-of-frame junction used to be truncated at the shift,
-                # which discarded its 3' half.  Each half is now read in its
-                # own frame instead; cdr_ntseq stays the exact read sequence.
                 repair = "none"
                 repair_confident = False
 
@@ -832,22 +594,408 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
         if pass_best is None:
             continue
 
-        # Scores are not comparable across passes (the positional bonuses
-        # differ), so rank on the signature first and only then on score.
-        # Anchor quality outranks productivity: the anchors are what locate the
-        # CDR3, whereas being in frame is a property of the biology.  A
-        # productive-looking call on degenerate anchors is simply the wrong
-        # location, and must not beat a real junction that carries an indel.
         if best is None or rank_key(pass_best) > rank_key(best):
             best = pass_best
 
-        # A canonical call is as good as this gets; anything short of that is
-        # worth letting a later pass try to beat -- which is how a read whose
-        # V/J coordinates disagree with the read still gets the right answer.
         if is_canonical(best):
             return best
 
     return best
+
+
+IMGT_CYS104_GAPPED = 309
+
+V_SEG_UPSTREAM = 90
+
+V_USABLE = dict(min_len=25, min_ident=0.75)
+J_USABLE = dict(min_len=15, min_ident=0.75)
+V_CLEAN = dict(min_len=40, min_ident=0.85)
+J_CLEAN = dict(min_len=20, min_ident=0.85)
+
+MAX_EXTRAPOLATION = 6
+
+
+def _norm_gene(name):
+    """'IGHV1-18*01' / 'IGHV1-18_01' / 'TRAV14/DV4*01' -> (gene, '01')."""
+    s = re.split(r"[,; ]", str(name).strip().upper())[0]
+    m = re.match(r"^(.*?)[*_](\d+)$", s)
+    if m:
+        gene, allele = m.group(1), m.group(2).zfill(2)
+    else:
+        gene, allele = s, None
+    return re.sub(r"[^A-Z0-9-]", "", gene.replace("/", "-")), allele
+
+
+def _is_na(value):
+    return value is None or str(value).strip().upper() in (
+        "", "NA", "NAN", "NONE", ".")
+
+
+class GermlineRef:
+
+    def __init__(self, ref_dir):
+        self.ref_dir = ref_dir
+        self.species = Counter()
+        self.v, self.j = {}, {}
+        self.v_by_gene, self.j_by_gene, self.j_by_locus = {}, {}, {}
+
+        for path in sorted(glob.glob(os.path.join(ref_dir, "*V.fasta*"))):
+            self._load_v(path)
+        for path in sorted(glob.glob(os.path.join(ref_dir, "*J.fasta*"))):
+            self._load_j(path)
+
+        if not self.v or not self.j:
+            raise ValueError("no IMGT V and J FASTA found in %s" % ref_dir)
+
+    def _record_species(self, fields):
+        if len(fields) > 2 and fields[2].strip():
+            self.species[fields[2].strip().split("_")[0]] += 1
+
+    @staticmethod
+    def _records(path):
+        header, buf = None, []
+        with open(path) as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if header is not None:
+                        yield header, "".join(buf)
+                    header, buf = line[1:], []
+                else:
+                    buf.append(line)
+        if header is not None:
+            yield header, "".join(buf)
+
+    def _load_v(self, path):
+        c = IMGT_CYS104_GAPPED
+        for header, gapped in self._records(path):
+            fields = header.split("|")
+            name = fields[1] if len(fields) > 1 else fields[0]
+            gapped = gapped.upper()
+            # Partial V-REGIONs that stop before Cys104 carry no anchor.
+            if len(gapped) < c + 3 or "." in gapped[c:c + 3]:
+                continue
+            key = _norm_gene(name)
+            if key in self.v:
+                continue
+            self._record_species(fields)
+            self.v[key] = (gapped.replace(".", ""), c - gapped[:c].count("."))
+            self.v_by_gene.setdefault(key[0], []).append(key)
+
+    def _load_j(self, path):
+        for header, seq in self._records(path):
+            fields = header.split("|")
+            name = fields[1] if len(fields) > 1 else fields[0]
+            seq = seq.upper().replace(".", "")
+            frame = to_int(fields[7]) if len(fields) > 7 else None
+            frames_try = [frame - 1] if frame else [0, 1, 2]
+
+            anchor = None
+            for pattern in (r"[WF]G.G", r"[WF]G..|[WF]..G"):
+                for f in frames_try:
+                    body = seq[f:]
+                    body = body[: len(body) // 3 * 3]
+                    m = re.search(pattern, str(Seq(body).translate()))
+                    if m:
+                        anchor = f + 3 * m.start()
+                        break
+                if anchor is not None:
+                    break
+            if anchor is None:
+                continue
+
+            key = _norm_gene(name)
+            if key in self.j:
+                continue
+            self.j[key] = (seq, anchor)
+            self.j_by_gene.setdefault(key[0], []).append(key)
+            self.j_by_locus.setdefault(locus_of(key[0]), []).append(key)
+
+    @staticmethod
+    def _lookup(table, by_gene, name):
+        if _is_na(name):
+            return None
+        gene, allele = _norm_gene(name)
+        if (gene, allele) in table:
+            return (gene, allele)
+        # Allele absent from this reference: any allele of the same gene.
+        cands = by_gene.get(gene)
+        return sorted(cands)[0] if cands else None
+
+    def v_key(self, name):
+        return self._lookup(self.v, self.v_by_gene, name)
+
+    def j_key(self, name):
+        return self._lookup(self.j, self.j_by_gene, name)
+
+    def j_keys_for_locus(self, locus):
+        return list(self.j_by_locus.get(locus, []))
+
+
+def default_germline_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("IMGT_gapped", "IMGT2025"):
+        path = os.path.join(here, name)
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def load_germline(germline, verbose=False):
+
+    if germline is None or isinstance(germline, GermlineRef):
+        return germline
+    path = str(germline)
+    if not os.path.isdir(path):
+        print(f"[cdr3] warning: germline reference {path} not found; "
+              f"running without the germline fallback", file=sys.stderr)
+        return None
+    try:
+        return GermlineRef(path)
+    except ValueError as exc:
+        print(f"[cdr3] warning: {exc}; running without the germline fallback",
+              file=sys.stderr)
+        return None
+
+
+_ALIGNER = None
+
+
+def _aligner():
+    global _ALIGNER
+    if _ALIGNER is None:
+        a = PairwiseAligner()
+        a.mode = "local"
+        a.match_score = 2
+        a.mismatch_score = -3
+        a.open_gap_score = -5
+        a.extend_gap_score = -2
+        _ALIGNER = a
+    return _ALIGNER
+
+
+def map_anchor(read, lo, hi, ref, ref_pos):
+
+    lo, hi = max(0, lo), min(len(read), hi)
+    if hi - lo < 20 or not ref:
+        return None
+    target = read[lo:hi]
+    try:
+        aln = _aligner().align(target, ref)[0]
+    except (IndexError, ValueError, OverflowError):
+        return None
+
+    t_blocks, r_blocks = aln.aligned
+    if len(t_blocks) == 0:
+        return None
+
+    matches = aligned = 0
+    pos = guess = best_dist = None
+    for (ts, te), (rs, re_) in zip(t_blocks, r_blocks):
+        ts, te, rs, re_ = int(ts), int(te), int(rs), int(re_)
+        aligned += te - ts
+        matches += sum(a == b for a, b in zip(target[ts:te], ref[rs:re_]))
+        if rs <= ref_pos < re_:
+            pos = ts + (ref_pos - rs)
+        elif pos is None:
+            d = rs - ref_pos if ref_pos < rs else ref_pos - re_ + 1
+            if best_dist is None or d < best_dist:
+                best_dist, guess = d, ts + (ref_pos - rs)
+
+    exact = pos is not None
+    if not exact:
+        if best_dist is None or best_dist > MAX_EXTRAPOLATION:
+            return None
+        pos = guess
+
+    return {
+        "pos": lo + pos,
+        "exact": exact,
+        "score": float(aln.score),
+        "identity": matches / aligned if aligned else 0.0,
+        "aln_len": aligned,
+    }
+
+
+def _passes(m, rule):
+    return (m is not None and m["aln_len"] >= rule["min_len"]
+            and m["identity"] >= rule["min_ident"])
+
+
+def _is_clean(m, rule):
+    return _passes(m, rule) and m["exact"]
+
+
+def _j_tier_at(frames, p):
+    """Tier of a J motif starting exactly at p (-1 if none)."""
+    hits = find_j_motifs(frames, p, p + 1, allow_weak=True)
+    return hits[0][1] if hits else -1
+
+
+def germline_locate(frames, ref, v_key, j_keys, locus_j_keys,
+                    v_end, j_start, j_end, min_len, max_len):
+
+    if ref is None or v_key is None or v_end is None:
+        return None
+
+    v_seq, v_cys = ref.v[v_key]
+    seg_lo = max(0, v_cys - V_SEG_UPSTREAM)
+    vmap = map_anchor(frames.seq, v_end - 150, v_end + 60,
+                      v_seq[seg_lo:], v_cys - seg_lo)
+    if not _passes(vmap, V_USABLE):
+        return None
+
+    p_c = vmap["pos"]
+    if not vmap["exact"]:
+        # Extrapolated: accept a real Cys one codon either side (same frame).
+        for d in (0, -3, 3):
+            if frames.aa_at(p_c + d) == "C":
+                p_c += d
+                break
+    if p_c < 0:
+        return None
+
+    def j_try(lo, hi, keys):
+        best = None
+        for key in keys:
+            j_seq, j_anchor = ref.j[key]
+            m = map_anchor(frames.seq, lo, hi, j_seq, j_anchor)
+            if not _passes(m, J_USABLE):
+                continue
+            n_aa = (m["pos"] - p_c) // 3 - 1
+            if m["pos"] <= p_c or not (min_len <= n_aa <= max_len):
+                continue
+            if best is None or m["score"] > best["score"]:
+                best = dict(m, key=key)
+        return best
+
+    jmap, j_window = None, None
+    if j_start is not None and j_keys:
+        hi = (j_end if j_end is not None else j_start + 60) + 60
+        jmap = j_try(j_start - 60, hi, j_keys)
+        j_window = "j_coord"
+    if jmap is None:
+
+        lo = p_c + 3 * (min_len + 1) - 30
+        hi = p_c + 3 * (max_len + 1) + 80
+        keys = j_keys or locus_j_keys
+        jmap = j_try(lo, hi, keys)
+        if jmap is None and j_keys and locus_j_keys:
+            jmap = j_try(lo, hi, locus_j_keys)
+        j_window = "cys_derived"
+
+    p_j = None
+    if jmap is not None:
+        p_j = jmap["pos"]
+        if not jmap["exact"]:
+            for d in (0, -3, 3):
+                if _j_tier_at(frames, p_j + d) >= 1:
+                    p_j += d
+                    break
+        if p_j + 3 > frames.length:
+            p_j = None
+
+    return {
+        "p_c": p_c, "p_j": p_j, "vmap": vmap, "jmap": jmap,
+        "j_key": jmap["key"] if jmap else None, "j_window": j_window,
+    }
+
+
+def germline_call(frames, loc, end_residue, expected_len,
+                  v_end, j_start, j_end, min_len, max_len, c_offset):
+    """Build a candidate from germline-placed anchors (fallback steps 2-3)."""
+    if loc is None or loc["p_j"] is None:
+        return None
+
+    p_c, p_j = loc["p_c"], loc["p_j"]
+    nt_len = p_j - p_c - 3
+    n_aa = nt_len // 3
+    if p_j <= p_c or not (min_len <= n_aa <= max_len):
+        return None
+
+    c_found = frames.aa_at(p_c) == "C"
+    j_tier = _j_tier_at(frames, p_j)
+    j_found = j_tier >= 1
+    n_found = int(c_found) + int(j_found)
+
+    in_frame = nt_len % 3 == 0
+    cdr_ntseq = frames.seq[p_c + 3:p_j]
+    junction_ntseq = frames.seq[p_c:p_j + 3]
+
+    repair, repair_confident = "none", False
+    if in_frame:
+        cdr_aa = str(Seq(cdr_ntseq).translate())
+    else:
+        cdr_aa, repair, repair_confident = translate_frameshifted(frames, p_c, p_j)
+    junction_aa = str(Seq(junction_ntseq[: len(junction_ntseq) // 3 * 3]).translate())
+
+    if not in_frame:
+        frame_status = "out_of_frame"
+    elif "*" in cdr_aa:
+        frame_status = "stop_codon"
+    elif "X" in cdr_aa:
+        frame_status = "ambiguous"
+    else:
+        frame_status = "productive"
+    productive = frame_status == "productive"
+
+    score, start_motif = score_candidate(
+        frames, p_c, p_j, max(j_tier, 0), end_residue, expected_len,
+        v_end, j_start, j_end, c_offset,
+    )
+    end_motif = "".join(x if x else "?" for x in (
+        frames.aa_at(p_j), frames.aa_at(p_j + 3),
+        frames.aa_at(p_j + 6), frames.aa_at(p_j + 9)))
+
+    vmap, jmap = loc["vmap"], loc["jmap"]
+    clean = _is_clean(vmap, V_CLEAN) and _is_clean(jmap, J_CLEAN)
+
+    if not productive:
+        conf = "low"
+    elif n_found >= 1:
+        conf = "medium"
+    else:
+        conf = "medium" if clean else "low"
+
+    method = {2: "germline_both_motif", 1: "germline_one_motif",
+              0: "germline_no_motif"}[n_found]
+
+    return {
+        "p_c": p_c, "p_j": p_j, "frame": p_c % 3,
+        "nt_start": p_c + 3, "nt_end": p_j,
+        "cdr_ntseq": cdr_ntseq, "cdr_aa": cdr_aa,
+        "junction_ntseq": junction_ntseq, "junction_aa": junction_aa,
+        "frame_status": frame_status, "productive": productive,
+        "score": score, "start_motif": start_motif, "end_motif": end_motif,
+        "search_method": method,
+        "anchor_inferred": n_found < 2,
+        "repair": repair, "repair_confident": repair_confident,
+        "conf_override": conf,
+        "anchor_source": "germline",
+        "germline_v_identity": round(vmap["identity"], 3),
+        "germline_j_identity": round(jmap["identity"], 3),
+        "germline_j": "%s*%s" % loc["j_key"] if loc["j_key"] else "NA",
+        "germline_j_window": loc["j_window"],
+    }
+
+
+def germline_check(cand, loc):
+    """Compare a call's anchors against the germline-derived positions."""
+    if loc is None:
+        return "na"
+    c_ok = loc["p_c"] == cand["p_c"]
+    if loc["p_j"] is None:
+        return "agree_v_only" if c_ok else "disagree_c"
+    j_ok = loc["p_j"] == cand["p_j"]
+    if c_ok and j_ok:
+        return "agree"
+    if c_ok:
+        return "disagree_j"
+    if j_ok:
+        return "disagree_c"
+    return "disagree_both"
 
 
 # ============================================================
@@ -855,14 +1003,9 @@ def search_oriented(frames, end_residue, expected_len, v_end, j_start, j_end,
 # ============================================================
 
 def confidence_of(cand, v_end, j_start):
-    """high / medium / low.
 
-    "high" is reserved for calls carrying the complete FR3/FR4 signature.  A
-    call that scores well on position alone but has lost Y-x-C or [WF]G-x-G is
-    capped at "medium" however high its score -- otherwise a confident-looking
-    label gets attached to exactly the calls most likely to be wrong.  Filter
-    on confidence == "high" for a precision-oriented set.
-    """
+    if cand.get("conf_override"):
+        return cand["conf_override"]
     if cand.get("anchor_inferred"):
         return "low"
     if not cand["productive"] or not is_canonical(cand):
@@ -879,20 +1022,9 @@ def confidence_of(cand, v_end, j_start):
     return "low"
 
 
-# ============================================================
-# FASTA
-# ============================================================
 
 def read_fasta(path, wanted=None):
-    """Load only the records named in `wanted` (all records if None).
 
-    Returns id -> list of sequences.  Read IDs are not unique in practice
-    (vdj_candidate.fa carries 57666 records under 57401 distinct IDs), and a
-    plain id -> sequence dict silently keeps whichever copy came last.  When
-    that copy is the shorter one, the row's alignment coordinates point past
-    the end of it and the read becomes uncallable, so every copy is kept and
-    the caller picks the one the coordinates actually fit.
-    """
     seqs = {}
     seq_id = None
     buf = []
@@ -918,12 +1050,7 @@ def read_fasta(path, wanted=None):
 
 
 def select_record(records, coords, v_seq=None):
-    """Pick the FASTA record a row's alignment coordinates refer to.
-
-    Returns (index, sequence).  With a single copy there is nothing to decide;
-    with several, prefer one long enough to contain the alignment, and among
-    those one that actually contains the aligned V sequence.
-    """
+ 
     if len(records) == 1:
         return 0, records[0]
 
@@ -932,8 +1059,6 @@ def select_record(records, coords, v_seq=None):
     if not fits:
         fits = list(enumerate(records))
 
-    # v_seq arrives as a float NaN when the cell is empty, so coerce rather
-    # than assume a string (NaN is truthy, which a bare `if v_seq` would miss).
     probe = "" if v_seq is None else str(v_seq).strip().upper().replace("-", "")
     if probe and probe not in ("NA", "NAN", "NONE", "."):
         for i, r in fits:
@@ -944,9 +1069,6 @@ def select_record(records, coords, v_seq=None):
     return max(fits, key=lambda ir: len(ir[1]))
 
 
-# ============================================================
-# Input adapters -- accept paths or in-memory objects
-# ============================================================
 
 REQUIRED_COLUMNS = ("Query",)
 
@@ -994,24 +1116,8 @@ def _load_fasta(fasta, wanted):
 
 def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
                  min_len=3, max_len=45, min_score=None, allow_weak_j=False,
-                 verbose=False):
-    """Extract CDR3 sequences and return them as a DataFrame.
-
-    table   : path to the annotation TSV, or a pandas DataFrame, or None.
-              Needs a Query column; v_gene/j_gene/strand and the four V/J
-              coordinate columns are all optional -- each is used when present
-              and worked around when absent.  None means "no annotation at
-              all": every read in the FASTA is scanned on the canonical
-              signature alone.
-    fasta   : path to the reads, or {id: sequence} / {id: [sequence, ...]}.
-    out_tsv : write the call table here (skipped when None).
-    out_bed : write BED6 in query coordinates here (skipped when None).
-    verbose : progress and per-category counts to stderr.  Off by default so
-              importing this into a pipeline stays quiet.
-
-    Returns the DataFrame; per-category counts are on df.attrs["stats"].
-    Nothing is written unless out_tsv / out_bed are given.
-    """
+                 verbose=False, germline=None, germline_check_all=True):
+ 
     if table is None:
         # No annotation at all: take every read in the FASTA and rely purely
         # on the canonical Y-x-C ... [WF]G-x-G signature.
@@ -1038,6 +1144,16 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
             f" duplicate records)",
             file=sys.stderr,
         )
+
+    ref = load_germline(germline)
+    if verbose:
+        if ref is None:
+            print("[cdr3] germline fallback disabled (no reference)",
+                  file=sys.stderr)
+        else:
+            species = ", ".join(s for s, _ in ref.species.most_common()) or "?"
+            print(f"[cdr3] germline: {len(ref.v)} V / {len(ref.j)} J alleles "
+                  f"({species}) from {ref.ref_dir}", file=sys.stderr)
 
     cdr3_results = []
     bed_data = []
@@ -1080,21 +1196,17 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
         if len(records) > 1:
             stats["duplicate_read_id"] += 1
 
-        # --- locus --------------------------------------------------------
-        # The locus only picks which of W / F to prefer at position 118 and
-        # sets the weak length prior -- neither is essential, and find_j_motifs
-        # accepts both aromatics regardless.  So an unidentified V/J is no
-        # reason to drop the read: search with both anchors and let the
-        # canonical-signature requirement do the filtering.
         locus = locus_of(v_gene) or locus_of(j_gene)
 
         if locus is None:
             stats["locus_unknown"] += 1
             end_residue = None            # no basis to prefer W over F
             expected_len = DEFAULT_EXPECTED_LEN
+            c_offset = EXPECTED_C_OFFSET
         else:
             end_residue = LOCUS_END_RESIDUE[locus]
             expected_len = LOCUS_EXPECTED_LEN.get(locus, DEFAULT_EXPECTED_LEN)
+            c_offset = LOCUS_C_OFFSET.get(locus, EXPECTED_C_OFFSET)
 
         # --- which orientations to try -------------------------------------
         if strand == "Plus/Plus":
@@ -1102,12 +1214,19 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
         elif strand == "Plus/Minus":
             orientations = [True]
         else:
-            # v4 dropped these rows; the J coordinates are still usable, so
-            # score both orientations and keep the better one.
             orientations = [False, True]
+
+        v_key = j_key = None
+        locus_j_keys = []
+        if ref is not None:
+            v_key = ref.v_key(v_gene)
+            j_key = ref.j_key(j_gene)
+            locus_j_keys = ref.j_keys_for_locus(locus) if locus else []
+        j_keys = [j_key] if j_key else []
 
         best = None
         best_meta = None
+        best_rank = None
 
         for reverse in orientations:
 
@@ -1126,23 +1245,51 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
             cand = search_oriented(
                 frames, end_residue, expected_len,
                 v_end, j_start, j_end, min_len, max_len,
-                allow_weak=allow_weak_j,
+                allow_weak=allow_weak_j, c_offset=c_offset,
             )
 
-            if cand is None:
-                # Motif search found nothing: fall back to placing 105-117 by
-                # IMGT offset from whichever alignment coordinate we have.
-                cand = rescue_by_position(
-                    frames, end_residue, v_end, j_start, j_end,
-                    min_len, max_len,
+            canonical = cand is not None and anchors_canonical(cand)
+            loc = None
+            if ref is not None and (not canonical or germline_check_all):
+                loc = germline_locate(
+                    frames, ref, v_key, j_keys, locus_j_keys,
+                    v_end, j_start, j_end, min_len, max_len,
                 )
+
+            if canonical:
+                # Step 1: both anchors found by motif -- v7 call as is.
+                cand["anchor_source"] = "motif"
+                tier = 4
+            else:
+                # Steps 2-3: place the missing side(s) from the germline.
+                g = germline_call(
+                    frames, loc, end_residue, expected_len,
+                    v_end, j_start, j_end, min_len, max_len, c_offset,
+                )
+                if g is not None and (g["conf_override"] == "medium"
+                                      or cand is None):
+                    cand, tier = g, (3 if g["conf_override"] == "medium" else 1)
+                elif cand is not None:
+                    cand["anchor_source"] = "motif_noncanonical"
+                    tier = 2
+                else:
+                    cand = rescue_by_position(
+                        frames, end_residue, v_end, j_start, j_end,
+                        min_len, max_len, c_offset=c_offset,
+                        expected_len=expected_len,
+                    )
+                    if cand is not None:
+                        cand["anchor_source"] = "offset"
+                        cand["conf_override"] = "low"
+                    tier = 0
 
             if cand is None:
                 continue
 
-            if best is None or cand["score"] > best["score"]:
-                best = cand
-                best_meta = (reverse, frames, v_end, j_start)
+            rank = (tier, cand["score"])
+            if best is None or rank > best_rank:
+                best, best_rank = cand, rank
+                best_meta = (reverse, frames, v_end, j_start, loc)
 
         if best is None:
             stats["not_found"] += 1
@@ -1154,9 +1301,16 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
             stats["below_min_score"] += 1
             continue
 
-        reverse, frames, v_end, j_start = best_meta
+        reverse, frames, v_end, j_start, loc = best_meta
         confidence = confidence_of(best, v_end, j_start)
         qc = qc_of(best)
+        g_check = germline_check(best, loc) if ref is not None else "na"
+        if (best.get("anchor_source") == "motif_noncanonical"
+                and g_check.startswith("disagree")):
+            # Degenerate anchors AND the germline puts them elsewhere.
+            confidence = "low"
+        stats[f"source_{best.get('anchor_source', 'motif')}"] += 1
+        stats[f"germline_check_{g_check}"] += 1
 
         stats["found"] += 1
         stats[f"qc_{qc}"] += 1
@@ -1164,7 +1318,6 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
         stats[f"conf_{confidence}"] += 1
         stats[f"status_{best['frame_status']}"] += 1
 
-        # --- back to query coordinates for the BED -------------------------
         if reverse:
             q_start = seq_len - best["nt_end"]
             q_end = seq_len - best["nt_start"]
@@ -1202,6 +1355,11 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
             "end_motif": best["end_motif"],
             "cdr_start": q_start,
             "cdr_end": q_end,
+            "anchor_source": best.get("anchor_source", "motif"),
+            "germline_check": g_check,
+            "germline_v_identity": best.get("germline_v_identity"),
+            "germline_j_identity": best.get("germline_j_identity"),
+            "germline_j": best.get("germline_j"),
         })
 
         bed_data.append({
@@ -1219,6 +1377,8 @@ def extract_cdr3(table=None, fasta=None, out_tsv=None, out_bed=None, sep="\t",
         "qc", "anchor_inferred", "repair",
         "junction_aa", "junction_ntseq", "score", "confidence",
         "start_motif", "end_motif", "cdr_start", "cdr_end",
+        "anchor_source", "germline_check", "germline_v_identity",
+        "germline_j_identity", "germline_j",
     ])
 
     bed_df = pd.DataFrame(bed_data, columns=[
@@ -1279,6 +1439,15 @@ def main():
     parser.add_argument("--allow-weak-j", action="store_true",
                         help="also accept J anchors with no glycine in [WF]G.G "
                              "(raises recall, lowers precision)")
+    parser.add_argument("--germline-dir", default=None,
+                        help="IMGT V (gapped) / J FASTA directory for the "
+                             "germline fallback; must match the species "
+                             "(default: IMGT_gapped/ or IMGT2025/ next to "
+                             "this script, i.e. human)")
+    parser.add_argument("--no-germline", action="store_true",
+                        help="disable the germline fallback (v7 behaviour)")
+    parser.add_argument("--no-germline-check", action="store_true",
+                        help="skip cross-checking motif calls against germline")
     parser.add_argument("--quiet", action="store_true")
 
     args = parser.parse_args()
@@ -1293,6 +1462,9 @@ def main():
         min_score=args.min_score,
         allow_weak_j=args.allow_weak_j,
         verbose=not args.quiet,
+        germline=(None if args.no_germline
+                  else args.germline_dir or default_germline_dir()),
+        germline_check_all=not args.no_germline_check,
     )
 
 

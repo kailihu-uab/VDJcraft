@@ -2,6 +2,25 @@
 import re
 import os
 
+# IMGT allele separator. The bundled blastn databases name alleles 'IGHV1-2_01';
+# every output uses the IMGT form 'IGHV1-2*01'. Only names of the form
+# <IG|TR><gene>_<allele digits> are rewritten, so constant-region records such as
+# 'IGHG1_chr14_105741338_105743071' are left untouched.
+_ALLELE_SEP = re.compile(r"((?:IG|TR)[A-Z0-9/\-]+?)_(\d{1,3})")
+
+
+def normalize_gene(name):
+    """'IGHV1-2_01' -> 'IGHV1-2*01'. Accepts comma-separated lists; idempotent;
+    non-strings (NaN) and placeholders ('.', 'NA') pass through unchanged."""
+    if not isinstance(name, str):
+        return name
+    out = []
+    for part in name.split(","):
+        token = part.strip()
+        m = _ALLELE_SEP.fullmatch(token)
+        out.append(f"{m.group(1)}*{m.group(2)}" if m else token)
+    return ",".join(out)
+
 
 def blastfmt(f,f1):
   with open(f1, 'w') as g:
@@ -34,9 +53,9 @@ def blastfmt(f,f1):
                    qstart = qend = 0
                    sstart = send = 0
               #     query=query1
-                   sname = match.group(1)
+                   sname = normalize_gene(match.group(1).split()[0])
                else:
-                   sname = match.group(1)
+                   sname = normalize_gene(match.group(1).split()[0])
                continue
          match = re.search(r"Query\s+(\d+)\s+(\S+)\s+(\d+)", line)
          if match:

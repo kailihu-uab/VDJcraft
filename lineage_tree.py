@@ -11,6 +11,8 @@ import subprocess
 
 import numpy as np
 
+from script import normalize_gene
+
 MIN_NODE_READS = 2       # reads a subclone needs to exist
 MIN_MUT_READS = 2        # reads a mutation needs before it can define one
 MIN_STEP_MUTATIONS = 1   # new mutations a node must add over its ancestor
@@ -137,8 +139,8 @@ def region_of(codon):
 def load_germline(path, patterns=("IG*V*.fasta*", "IG*V*.fa", "IG*V*.fasta")):
     """Load a germline V reference. Accepts a FASTA file or a directory of them.
 
-    Returns (alleles, is_gapped). Allele keys use the pipeline's naming
-    (IGHV1-69D_01), so IMGT '*' separators are converted.
+    Returns (alleles, is_gapped). Allele keys use the pipeline's IMGT
+    naming (IGHV1-69D*01); legacy '_' separators are converted to '*'.
     """
     if os.path.isdir(path):
         files = []
@@ -161,7 +163,7 @@ def load_germline(path, patterns=("IG*V*.fasta*", "IG*V*.fa", "IG*V*.fasta")):
                 h = line[1:]
                 # IMGT: accession|allele|species|...   plain: allele [desc]
                 f = h.split("|")
-                name = (f[1] if len(f) > 1 and f[1] else h.split()[0]).replace("*", "_")
+                name = normalize_gene(f[1] if len(f) > 1 and f[1] else h.split()[0])
                 ref.setdefault(name, "")
             elif name is not None:
                 ref[name] += line.strip()
@@ -170,11 +172,12 @@ def load_germline(path, patterns=("IG*V*.fasta*", "IG*V*.fa", "IG*V*.fasta")):
 
 
 
-_PARALOG_D = re.compile(r"(\d)D(?=_\d+$)")
+_PARALOG_D = re.compile(r"(\d)D(?=[*_]\d+$)")
 
 
 def germline_for(ref, allele):
  
+    allele = normalize_gene(allele)
     if allele in ref:
         return allele, ref[allele]
     key = _PARALOG_D.sub(r"\1", allele)

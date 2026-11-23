@@ -30,7 +30,9 @@ def process_line(line,cutoff):
     if identpct > cutoff:
         v_col = ['IGHV', 'IGKV','IGLV', 'TRAV', 'TRBV', 'TRGV', 'TRDV']
         j_col = ['IGHJ', 'IGKJ','IGLJ', 'TRAJ', 'TRBJ', 'TRGJ', 'TRDJ']
-        c_col = ['IGHA', 'IGHE', 'IGHG', 'IGHD chr14','IGHM','IGLC','IGKC','TRGC','TRBC','TRDC','TRAC']
+        # 'IGHD_chr14' is the IgD constant region (record name in IMGT_VJC); the bare
+        # prefix 'IGHD' would also catch D-segment names, so the suffix is kept.
+        c_col = ['IGHA', 'IGHE', 'IGHG', 'IGHD_chr14', 'IGHD chr14', 'IGHM', 'IGLC', 'IGKC', 'TRGC', 'TRBC', 'TRDC', 'TRAC']
 
         if any(condition in gene_name for condition in v_col):
             group_key = 'V'
@@ -76,7 +78,7 @@ def find_alt(max_line, candidates):
 
 def top_extract(input_file,add_file,output_file, output_vj, out_vgene, cutoff, score_cutoff=300, output_alt=None):
     if output_alt is None:
-        output_alt = os.path.splitext(output_file)[0] + '_alt.txt'
+        output_alt = os.path.splitext(output_file)[0] + '_alt.tsv'
 
     current_query = None
     v_max_line = None

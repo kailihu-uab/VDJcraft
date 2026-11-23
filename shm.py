@@ -7,6 +7,7 @@ import itertools
 import os
 import re
 
+from script import normalize_gene
 from error_correct import align, signature, TRANSITIONS, is_hotspot
 
 MIN_CLONE_READS = 3
@@ -55,7 +56,7 @@ def load_germline(path, patterns=("IG*V*.fasta*", "IG*V*.fa", "IG*V*.fasta")):
                 h = line[1:]
                 # IMGT: accession|allele|species|...   plain: allele [desc]
                 f = h.split("|")
-                name = (f[1] if len(f) > 1 and f[1] else h.split()[0]).replace("*", "_")
+                name = normalize_gene(f[1] if len(f) > 1 and f[1] else h.split()[0])
                 ref.setdefault(name, "")
             elif name is not None:
                 ref[name] += line.strip()
@@ -64,11 +65,12 @@ def load_germline(path, patterns=("IG*V*.fasta*", "IG*V*.fa", "IG*V*.fasta")):
 
 
 
-_PARALOG_D = re.compile(r"(\d)D(?=_\d+$)")
+_PARALOG_D = re.compile(r"(\d)D(?=[*_]\d+$)")
 
 
 def germline_for(ref, allele):
 
+    allele = normalize_gene(allele)
     if allele in ref:
         return allele, ref[allele]
     key = _PARALOG_D.sub(r"\1", allele)
