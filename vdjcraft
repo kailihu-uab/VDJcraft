@@ -450,25 +450,6 @@ else:
     print(f"note: {IMGT_gapped} not found; skipping CDR1/CDR2 extraction")
 
 
-
-#cdr1_temp = generate_output_file("cdr1.tsv")
-#cdr2_temp = generate_output_file("cdr2.tsv")
-#dfcdr2 = generate_output_file("dfcdr2_temp.tsv")
-#df_v = pd.read_csv(vgene_temp, sep='\t', header=0)
-#cdr1_df = cdr1_cdr2.extract_cdr1_sequence(df_v)
-#write_tsv(cdr1_df, cdr1_temp, na_rep='out_of_frame')
-#df2 = pd.read_csv(CDR2_consensus, sep='\t', header=0)
-# CDR2 consensus is per gene: drop the allele (IGHV1-2*01 -> IGHV1-2)
-#df_v['v_gene'] = df_v['v_gene'].str.replace(r'[*_].*', '', regex=True)
-#df_cdr2 = pd.merge(df_v, df2, on='v_gene', how='inner')
-#df_cdr2.to_csv(dfcdr2, sep='\t', index=False, na_rep='out_of_frame')
-#if df_cdr2.empty:
-#    print("Merge resulted in an empty DataFrame. Skipping CDR2 extraction.")
-#else:
-#    cdr2_df = cdr1_cdr2.cdr2_extract(df_cdr2, 'v_gene', 'strand', 'v_seq', 'cdr2seq', 'cdr2_rev', 'Query')
-#    cdr2_df.to_csv(cdr2_temp, sep='\t', index=False, na_rep='out_of_frame')
-
-
 if args.shm or args.lineage:
     germline = args.germline or (IMGT_gapped if os.path.isdir(IMGT_gapped)
                                  else IMGT_ref + ".fa")
