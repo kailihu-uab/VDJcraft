@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+
+import argparse
+import re
+#from Bio.Blast.Applications import NcbiblastnCommandline
+from Bio import SeqIO
+import sys
+import shutil
+import pandas as pd
+import script
+#import dscript
+import high_confident
+import D_extract
+import error_correct
+import io
+import cdr3
+import cdr1_cdr2
+import tempfile
+import subprocess
+import os
+import math
+import shm
+import lineage_tree
+#need to install 'pip install biopython' to run import blast
+
+script_dir = os.path.dirname(os.path.abspath(__file__))
+# Paths to BED files inside your tool folder
+hs38_bed = os.path.join(script_dir, "VDJC_genome_CDSuniq.bed")
+hs37_bed = os.path.join(script_dir, "hg37_VDJ_CDSgenome.bed")
+Mm_bed = os.path.join(script_dir, "Mm39_VDJ_CDSgenome.bed")
+t2t_bed = os.path.join(script_dir, "T2T_VDJ_CDSgenome.bed")
+CDR2_consensus = os.path.join(script_dir, "CDR2.consensus.csv")
+IMGT_ref = os.path.join(script_dir, "IMGT_ref/IMGT_VJC")
+IMGT_D = os.path.join(script_dir, "IMGT_Dref/IMGT_D.new")
+# IMGT-GAPPED V reference for -n/--shm. The gaps carry IMGT unique numbering, which is
+# what lets each mutation be placed in its FR/CDR region; an ungapped reference still
+# scores mutation load but the region and selection sections are skipped.
+IMGT_gapped = os.path.join(script_dir, "IMGT_gapped")
+
+parser = argparse.ArgumentParser(description="A V(D)J recombination identifer for long-read transcriptome data")
+
+#set up the blastn command line
+group = parser.add_mutually_exclusive_group(required=True)
+group1 = parser.add_mutually_exclusive_group()
+group.add_argument('-I','--fastq', type=str, help="Enter your input file")
+group.add_argument('-b','--bam', type=str, help="input bam alignment file")
+group.add_argument('-ont','--ontfq', type=str, help="Enter your input ONT file")
+group1.add_argument('-t', '--t2t', action="store_true", help="Use T2T BED file")
+group1.add_argument('-hs37', '--hs37',action="store_true", help="Use hs37 BED file")
+group1.add_argument('-M', '--Mm', action="store_true", help="Use Mm BED file")
+parser.add_argument('-R','--database', type=str, help="Enter your database")
+parser.add_argument('-ref','--ref', type=str, help="Enter your human reference genome")
+parser.add_argument('-o', '--outs', type=str, help="Set output folder",required=True)
+parser.add_argument('-f','--outfile',type=str, default='vdjcraft', help="basename for the final report files (default: vdjcraft)")
+parser.add_argument('-p', '--VJIdent', type=int, default = 90, help="Enter preferred identifation percentage for VJ genes")
+parser.add_argument('-d', '--DIdent', type=int, default = 80, help="Enter preferred identifation percentage for D genes")
+parser.add_argument('-s', '--score', type=int, default = 300, help="Enter preferred matching score")
+parser.add_argument('-n', '--shm', action="store_true", help="SHM analysis")
+parser.add_argument('-m', '--mpct', type=int, default = 85, help="cutoff of matching rate for SHM (accepted for backward compatibility; the current SHM module scores against a germline reference instead)")
+parser.add_argument('-g', '--germline', type=str, help="germline V reference (FASTA file or directory) for -n/--shm and -L/--lineage; defaults to the bundled IMGT-gapped V reference")
+parser.add_argument('-r', '--corr', action="store_true",help="Enter to process error correction module")
+parser.add_argument('-L', '--lineage', action="store_true", help="subclone calling and lineage tree per clonotype")
+parser.add_argument('--min-step-mutations', type=int, default=lineage_tree.MIN_STEP_MUTATIONS, help=f"-L: new mutations a subclonotype must add over its parent, otherwise it merges into the parent (default {lineage_tree.MIN_STEP_MUTATIONS})")
+parser.add_argument('--min-mut-reads', type=int, default=lineage_tree.MIN_MUT_READS, help=f"-L: reads that must carry a mutation before it can define a subclonotype (default {lineage_tree.MIN_MUT_READS})")
+parser.add_argument('--min-node-reads', type=int, default=lineage_tree.MIN_NODE_READS, help=f"-L: reads a subclonotype needs to exist (default {lineage_tree.MIN_NODE_READS})")
+
+args = parser.parse_args()
+
+required_tools = ['blastn'] if args.bam else ['minimap2', 'samtools', 'blastn']
+missing_tools = [t for t in required_tools if shutil.which(t) is None]
+if missing_tools:
+    parser.error("required executable(s) not found on PATH: " + ", ".join(missing_tools))
+
+if not args.bam and not args.ref:
+    parser.error("You must provide --ref when FASTQ input is used. (--bam does not require reference)")
+
+if args.shm and not args.corr:
+    parser.error("-n/--shm scores mutation per clone, so it needs the corrected table; add -r/--corr")
+
+if args.lineage and not args.corr:
+    parser.error("-L/--lineage builds subclones per clone, so it needs the corrected table; add -r/--corr")
+
+if args.Mm:
+    IMGT_ref = os.path.join(script_dir, "Mm_IMGT_ref/Mm_IMGT_VJC")
+    IMGT_D = os.path.join(script_dir, "Mm_IMGT_Dref/Mm_IMGT_D")
+    IMGT_gapped = os.path.join(script_dir, "Mm_IMGT_gapped")
+else:
+    IMGT_ref = os.path.join(script_dir, "IMGT_ref/IMGT_VJC")
+    IMGT_D = os.path.join(script_dir, "IMGT_Dref/IMGT_D.new")
+
+if args.database:
+    # -R takes a blastn database prefix built with
+    # 'makeblastdb -in custom.fa -dbtype nucl -out custom'
+    db = args.database
+    IMGT_ref = os.path.splitext(db)[0] if db.endswith(('.fa', '.fasta', '.fna')) else db
+
+print("VDJcraft is running")
+
+output_folder = args.outs
+# The output folder is wiped on every run; refuse paths whose removal would take the
+# working directory, the home directory or the tool itself with it.
+_out = os.path.realpath(output_folder)
+_protected = {os.path.realpath(p) for p in (os.getcwd(), os.path.expanduser("~"), script_dir, "/")}
+if _out in _protected or any(p.startswith(_out + os.sep) for p in _protected):
+    parser.error(f"-o/--outs {output_folder!r} would delete the working directory, the home "
+                 f"directory or the VDJcraft install; choose a dedicated output folder")
+if os.path.exists(output_folder):
+    print(f"removing existing output folder {output_folder}")
+    shutil.rmtree(output_folder)
+os.makedirs(output_folder)
+def generate_output_file(file_name):
+    return os.path.join(output_folder, file_name)
+
+
+in_file = args.fastq
+ont_file=args.ontfq
+temp = "temp_folder"
+temp_dir = generate_output_file(temp)
+os.makedirs(temp_dir, exist_ok=True)
+
+minimap2_output_file = os.path.join(temp_dir, 'minimap2_output.sam')
+if args.bam:
+    samtools_bam_file = args.bam
+else:
+    if args.ontfq:
+        minimap2_cmd = ['minimap2', '-t', '8', '-ax', 'splice', args.ref, ont_file]
+    else:
+        minimap2_cmd = ['minimap2', '-ax', 'splice:hq', '-uf', args.ref, in_file]
+#minimap2_cmd = ['minimap2', '-t 8', '-ax', 'splice:hq', '-uf', '/data/scratch/klhu0502/raw_data/GRCh38_full_analysis_set_plus_decoy_hla.fa', in_file]
+#minimap2_cmd = ['minimap2', '-t 8', '-ax', 'splice','/data/scratch/klhu0502/raw_data/GRCh38_full_analysis_set_plus_decoy_hla.fa', ont_file]
+
+    with open(minimap2_output_file, 'w') as minimap2_output:
+        minimap2_proc = subprocess.run(minimap2_cmd, stdout=minimap2_output, check=True)
+
+    samtools_bam_file = os.path.join(temp_dir, 'samtools_output.bam')
+    samtools_cmd = ['samtools', 'view', '-b', minimap2_output_file]
+    with open(samtools_bam_file, 'wb') as samtools_bam_output:
+        samtools_proc = subprocess.run(samtools_cmd, stdout=samtools_bam_output, check=True)
+
+
+sorted_bam_file = os.path.join(temp_dir, 'sorted_output.bam')
+samtools_cmd_sort = ['samtools', 'sort', samtools_bam_file]
+with open(sorted_bam_file, 'wb') as sorted_bam_output:
+    samtools_proc_sort = subprocess.run(samtools_cmd_sort, stdout=sorted_bam_output, check=True)
+
+samtools_cmd_index = ['samtools', 'index', sorted_bam_file]
+samtools_proc_index = subprocess.run(samtools_cmd_index, check=True)
+
+if args.t2t:
+    bed_file = t2t_bed
+elif args.Mm:
+    bed_file = Mm_bed
+elif args.hs37:
+    bed_file = hs37_bed
+else:
+    bed_file = hs38_bed
+
+#/data/user/klhu0502/work/longscript/vdjtool/VDJC_genome_CDSuniq.bed
+samtools_vdj_bam = os.path.join(temp_dir, 'samtools_vdj.bam')
+samtools_cmd3 = ['samtools', 'view', '-b', '-L', bed_file, sorted_bam_file]
+with open(samtools_vdj_bam, 'wb') as vdj_bam:
+    samtools_proc_vdj = subprocess.run(samtools_cmd3, stdout=vdj_bam, check=True)
+
+samtools_cmd_view = ['samtools', 'view', samtools_vdj_bam]
+samtools_proc_view = subprocess.run(samtools_cmd_view, stdout=subprocess.PIPE, check=True)
+cut_cmd = ['cut', '-f', '1,3,4']
+cut_proc = subprocess.run(cut_cmd, input=samtools_proc_view.stdout, stdout=subprocess.PIPE)
+columns = ['Query', 'chr', 'position']
+pos_df = pd.read_csv(io.StringIO(cut_proc.stdout.decode()), sep='\t', header=None, names=columns)
+
+table ='table.tsv'
+tablefile=generate_output_file(table)
+with open (tablefile, 'w') as c:
+    pos_df.to_csv(c, sep='\t', index=False, na_rep='NA')
+
+cand_file = 'vdj_cand.fa'
+file_path=generate_output_file(cand_file)
+samtools_cmd5 = ['samtools', 'fasta', '-F', '4', samtools_vdj_bam]
+with open (file_path, 'w') as k:
+    subprocess.run(samtools_cmd5, stdout=k, stderr=subprocess.DEVNULL, check=True)
+
+
+def remove_empty_fasta(input_fasta, output_fasta):
+    with open(input_fasta) as fin, open(output_fasta, "w") as fout:
+        header = None
+        seq_lines = []
+
+        for line in fin:
+            line = line.strip()
+            if line.startswith(">"):
+                # write previous record if sequence is not empty
+                if header and len("".join(seq_lines)) > 0:
+                    fout.write(header + "\n")
+                    fout.write("".join(seq_lines) + "\n")
+
+                header = line
+                seq_lines = []
+            else:
+                seq_lines.append(line)
+
+        # handle last record
+        if header and len("".join(seq_lines)) > 0:
+            fout.write(header + "\n")
+            fout.write("".join(seq_lines) + "\n")
+
+
+def remove_fasta_record(input_fasta, output_fasta, seqid_to_remove):
+    with open(input_fasta) as fin, open(output_fasta, "w") as fout:
+        header = None
+        seq_lines = []
+        for line in fin:
+            line = line.rstrip()
+            if line.startswith(">"):
+                if header and seqid_to_remove not in header:
+                    fout.write(header + "\n" + "\n".join(seq_lines) + "\n")
+                header = line
+                seq_lines = []
+            else:
+                seq_lines.append(line)
+        # last record
+        if header and seqid_to_remove not in header:
+            fout.write(header + "\n" + "\n".join(seq_lines) + "\n")
+
+output_file = 'vdj_candidate.fa'
+file_candidate=generate_output_file(output_file)
+remove_empty_fasta(file_path,file_candidate)
+
+
+shutil.rmtree(temp_dir)
+
+blastout = "blastout.txt"
+file_blast=generate_output_file(blastout)
+if os.path.exists(file_blast):
+    os.remove(file_blast)
+
+
+blastn_cmd = ['blastn','-query',file_candidate,'-db',IMGT_ref, '-dust','no','-out',file_blast]
+subprocess.run(blastn_cmd, stderr=subprocess.DEVNULL, check=True)
+
+
+output_file = "raw_gene.tsv"
+raw=generate_output_file(output_file)
+if os.path.exists(raw):
+    os.remove(raw)
+
+with open(file_blast, 'r') as f:
+    script.blastfmt(f,raw)
+
+addline='addline.tsv'
+add_line=generate_output_file(addline)
+vdjout="vdjout.tsv"
+vdjc_out=generate_output_file(vdjout)
+vjfile="vjtemp.tsv"
+vjtemp=generate_output_file(vjfile)
+vgene="vgene.tsv"
+vgene_temp=generate_output_file(vgene)
+vjc_alt = generate_output_file("vjc_alt.tsv")
+VJIdent = args.VJIdent
+high_confident.top_extract(raw,add_line,vdjc_out,vjtemp,vgene_temp,VJIdent,args.score,
+                           output_alt=vjc_alt)
+
+
+dseq_file ='dgene_candidate.fa'
+file_dseq =generate_output_file(dseq_file)
+
+blastoutd = "blastoutd.txt"
+file_blastd=generate_output_file(blastoutd)
+if os.path.exists(file_blastd):
+   os.remove(file_blastd)
+
+bed_vj = pd.read_csv(vjtemp, sep='\t', header=0)
+bed_vj['dstart'] = bed_vj.apply(lambda row: row['v_queryend']-20 if row['strand'] == 'Plus/Plus' else row['j_queryend']-20, axis=1)
+bed_vj['dend'] = bed_vj.apply(lambda row: row['j_querystart']+20 if row['strand'] == 'Plus/Plus' else row['v_querystart']+20, axis=1)
+D_extract.extract_sequences(file_path, bed_vj, file_dseq)
+blastn_d = ['blastn','-query',file_dseq,'-db',IMGT_D, '-word_size','7','-evalue','0.05','-out',file_blastd]
+subprocess.run(blastn_d, stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL, check=True)
+
+# D genes allowed per read, from its V/J locus: IGH -> IGHD, TRB -> TRBD, TRD -> TRDD,
+# IGK/IGL/TRA/TRG -> none. A read can appear more than once (supplementary records),
+# so the union over its records is kept here and each row is re-checked after the merge.
+d_allowed = {}
+for q, v, j in bed_vj[['Query', 'v_gene', 'j_gene']].itertuples(index=False):
+    prefix = D_extract.d_locus_for(v, j)
+    if prefix:
+        d_allowed.setdefault(q, set()).add(prefix)
+
+output_filename = "raw_dgene.tsv"
+rawd=generate_output_file(output_filename)
+
+
+with open(file_blastd, 'r') as d:
+    script.blastfmt(d,rawd)
+
+dout="top_dgene.tsv"
+d_out=generate_output_file(dout)
+d_alt = generate_output_file("dgene_alt.tsv")
+DIdent = args.DIdent
+D_extract.top_extract(rawd,d_out,DIdent,output_alt=d_alt,allowed=d_allowed)
+
+def select_best_vdj(df, cols):
+    return df.dropna(subset=['Query']).loc[
+        df.assign(
+            missing=df[cols].replace(['.', 'NA', ''], pd.NA).isna().sum(axis=1)
+        ).groupby('Query')['missing'].idxmin()
+    ]
+
+
+def attach_alt(df, alt_path):
+    """Add the alt_* columns of a *_alt.tsv to the table it was written alongside.
+    Both files get one row per query block in the same order, so rows pair up by
+    position (a Query-only join would cross duplicate records of the same read)."""
+    alt = pd.read_csv(alt_path, sep='\t', header=0, dtype=str)   # 'NA' (no alternative) -> '.'
+    alt['Query'] = alt['Query'].astype(str)
+    alt_cols = [c for c in alt.columns if c != 'Query']
+    if len(alt) == len(df) and (alt['Query'].values == df['Query'].astype(str).values).all():
+        return pd.concat([df.reset_index(drop=True), alt[alt_cols]], axis=1)
+    alt = alt.drop_duplicates('Query')
+    return pd.merge(df, alt, on='Query', how='left')
+
+
+def normalize_gene_columns(df, cols=('v_gene', 'd_gene', 'j_gene', 'c_gene',
+                                     'alt_v', 'alt_d', 'alt_j')):
+    """IMGT allele names (IGHV1-2*01) in every gene column present."""
+    for c in cols:
+        if c in df.columns:
+            df[c] = df[c].map(script.normalize_gene)
+    return df
+
+
+def write_tsv(df, path, na_rep='.'):
+    normalize_gene_columns(df).to_csv(path, sep='\t', index=False, na_rep=na_rep)
+
+
+orig_vdj = "vdjc_original.tsv"
+mergevdjc= generate_output_file(orig_vdj)
+
+df_vjc = attach_alt(pd.read_csv(vdjc_out, sep='\t', header=0), vjc_alt)
+df_d = attach_alt(pd.read_csv(d_out, sep='\t', header=0), d_alt)
+# one D call per read: prefer a record that has a D gene
+df_d = (df_d.assign(_no_d=df_d['d_gene'].isna())
+            .sort_values('_no_d', kind='stable')
+            .drop_duplicates('Query')
+            .drop(columns='_no_d'))
+df_vjc = select_best_vdj(df_vjc, ['v_gene', 'j_gene', 'c_gene'])
+# left join of the V/J/C calls (with alt_v, alt_j) and the D calls (with alt_d) by Query
+merge_vdjc = pd.merge(df_vjc, df_d, on='Query', how='left')
+merge_vdjc = merge_vdjc[['v_gene','d_gene','j_gene','c_gene','v_seq','d_seq','j_seq','Query',
+                         'alt_v','alt_d','alt_j']]
+for c in ('d_gene', 'd_seq', 'alt_d'):
+    merge_vdjc[c] = merge_vdjc[c].astype(object)
+# a D gene must belong to the read's own locus (no IGHD on a TRBV read, no D at all on
+# IGK/IGL/TRA/TRG reads)
+bad_d = ~merge_vdjc.apply(lambda r: D_extract.d_matches_locus(r['d_gene'], r['v_gene'], r['j_gene']), axis=1)
+merge_vdjc.loc[bad_d, ['d_gene', 'd_seq', 'alt_d']] = '.'
+write_tsv(merge_vdjc, mergevdjc)
+
+
+
+def add_count_column_orig(df, sort_by_count=True):
+    cols = ['v_gene', 'd_gene', 'j_gene', 'c_gene', 'cdr_sequence', 'aa_sequence', 'Query']
+
+    grouped = df.groupby(cols, dropna=False).size().reset_index(name='count')
+
+    reordered_cols = ['count'] + [col for col in cols if col != 'Query'] + ['Query']
+    grouped = grouped[reordered_cols]
+
+    if sort_by_count:
+        grouped = grouped.sort_values(by='count', ascending=False).reset_index(drop=True)
+
+    return grouped
+
+
+def add_count_column(df, sort_by_count=True):
+
+    cols = ['v_gene','d_gene','j_gene','c_gene','cdr_sequence','aa_sequence']
+
+    grouped = df.groupby(cols, dropna=False).agg(
+        count=('Query','size'),
+        queries=('Query', lambda x: ','.join(x))
+    ).reset_index()
+
+    ordered_cols = ['count', 'v_gene', 'd_gene', 'j_gene', 'c_gene', 'cdr_sequence', 'aa_sequence']
+    grouped = grouped[ordered_cols]
+
+    if sort_by_count:
+        grouped = grouped.sort_values(by='count', ascending=False).reset_index(drop=True)
+
+    return grouped
+
+
+cdr3_file = "cdr3.tsv"
+cdr3_bed = "cdr3.bed"
+cdr3_temp = generate_output_file(cdr3_file)
+bed_temp = generate_output_file(cdr3_bed)
+cdr3_df = cdr3.cdr3_extract(vjtemp, file_path, bed_temp, cdr3_temp,
+                            germline=IMGT_gapped)
+# vdj_cand.fa (raw samtools FASTA) was only needed for D and CDR3 extraction;
+# vdj_candidate.fa, the same reads without empty records, is kept
+if os.path.exists(file_path):
+    os.remove(file_path)
+
+cdr_slim = cdr3_df[['Query', 'cdr_ntseq', 'cdr_aa']].rename(
+    columns={'cdr_ntseq': 'cdr_sequence', 'cdr_aa': 'aa_sequence'})
+
+
+
+if args.corr:
+    corr_input = generate_output_file("vdjc_precorrection.tsv")
+    correct_vdjc = generate_output_file("vdjc_corrected.tsv")
+    df_vdjc = pd.read_csv(mergevdjc, sep='\t', header=0)
+    pos_vdjc = pd.merge(cdr_slim, df_vdjc, on='Query', how='left')
+    write_tsv(pos_vdjc, corr_input)
+
+    # run_clone_correction reads a TSV path and writes the corrected table,
+    # the clone consensus FASTA and a QC report itself.
+    error_correct.run_clone_correction(
+        corr_input,
+        out_tsv=correct_vdjc,
+        out_fasta=generate_output_file("vdjc_corrected.fa"),
+        out_qc=generate_output_file("vdjc_qc_report.txt"),
+        verbose=False)
+    df_allvdj = pd.read_csv(correct_vdjc, sep='\t', header=0)
+else:
+    correct_vdjc = None
+    df_allvdj = pd.merge(pd.read_csv(mergevdjc, sep='\t', header=0),
+                         cdr_slim, on='Query', how='left')
+
+
+vdj_report = args.outfile + "_ident.tsv"
+vdj_clono = args.outfile + "_report.tsv"
+final_vdjc = generate_output_file(vdj_report)
+final_clono = generate_output_file(vdj_clono)
+cols = ['v_gene', 'd_gene', 'j_gene', 'c_gene']
+df_final = select_best_vdj(df_allvdj, cols)
+df_final = df_final[['Query', 'v_gene', 'd_gene', 'j_gene', 'c_gene', 'cdr_sequence','aa_sequence']]
+df_final = normalize_gene_columns(df_final.copy())
+df_final[['cdr_sequence','aa_sequence']] = df_final[['cdr_sequence','aa_sequence']].fillna('out_of_frame')
+result_df = add_count_column(df_final)
+df_final.to_csv(final_vdjc, sep='\t', index=False, na_rep='out_of_frame')
+result_df.to_csv(final_clono, sep='\t', index=False, na_rep='out_of_frame')
+
+
+# CDR1/CDR2 by IMGT numbering: align each V to its IMGT-gapped germline allele and
+# read off gapped nt 79-114 (CDR1) and 166-195 (CDR2).
+if os.path.isdir(IMGT_gapped):
+    df_v = pd.read_csv(vgene_temp, sep='\t', header=0)
+    cdr12_df = cdr1_cdr2.extract_cdr12(df_v, IMGT_gapped)
+    write_tsv(cdr12_df, generate_output_file("cdr12.tsv"), na_rep='NA')
+else:
+    print(f"note: {IMGT_gapped} not found; skipping CDR1/CDR2 extraction")
+
+
+
+#cdr1_temp = generate_output_file("cdr1.tsv")
+#cdr2_temp = generate_output_file("cdr2.tsv")
+#dfcdr2 = generate_output_file("dfcdr2_temp.tsv")
+#df_v = pd.read_csv(vgene_temp, sep='\t', header=0)
+#cdr1_df = cdr1_cdr2.extract_cdr1_sequence(df_v)
+#write_tsv(cdr1_df, cdr1_temp, na_rep='out_of_frame')
+#df2 = pd.read_csv(CDR2_consensus, sep='\t', header=0)
+# CDR2 consensus is per gene: drop the allele (IGHV1-2*01 -> IGHV1-2)
+#df_v['v_gene'] = df_v['v_gene'].str.replace(r'[*_].*', '', regex=True)
+#df_cdr2 = pd.merge(df_v, df2, on='v_gene', how='inner')
+#df_cdr2.to_csv(dfcdr2, sep='\t', index=False, na_rep='out_of_frame')
+#if df_cdr2.empty:
+#    print("Merge resulted in an empty DataFrame. Skipping CDR2 extraction.")
+#else:
+#    cdr2_df = cdr1_cdr2.cdr2_extract(df_cdr2, 'v_gene', 'strand', 'v_seq', 'cdr2seq', 'cdr2_rev', 'Query')
+#    cdr2_df.to_csv(cdr2_temp, sep='\t', index=False, na_rep='out_of_frame')
+
+
+if args.shm or args.lineage:
+    germline = args.germline or (IMGT_gapped if os.path.isdir(IMGT_gapped)
+                                 else IMGT_ref + ".fa")
+    if not args.germline and not os.path.isdir(IMGT_gapped):
+        print(f"note: {IMGT_gapped} not found; using the ungapped reference, so the "
+              f"FR/CDR region analysis will be skipped")
+
+if args.shm:
+    try:
+        shm.run_shm_analysis(correct_vdjc,
+                             germline=germline,
+                             out_report=generate_output_file("shm_report.txt"),
+                             out_tsv=generate_output_file("shm_per_clone.tsv"),
+                             verbose=False)
+    except SystemExit as e:
+        print(f"SHM analysis skipped: {e}")
+
+if args.lineage:
+    # writes <outfile>.lineage_nodes.tsv, .lineage_edges.tsv, .lineage.newick,
+    # .lineage_sequences.fasta, .subclones_tree.tsv and, when Rscript and the R packages
+    # are available, .lineage_trees.pdf (the 20 largest multi-subclone trees, drawn by the
+    # bundled plot_lineage.R) into the output folder
+    try:
+        lineage_tree.run_subclone_tree(correct_vdjc,
+                                       germline=germline,
+                                       out_prefix=generate_output_file(args.outfile),
+                                       min_step=args.min_step_mutations,
+                                       min_mut_reads=args.min_mut_reads,
+                                       min_node_reads=args.min_node_reads,
+                                       verbose=False)
+    except SystemExit as e:
+        print(f"lineage tree skipped: {e}")
+
+print(f"VDJcraft finished; results in {output_folder}")
