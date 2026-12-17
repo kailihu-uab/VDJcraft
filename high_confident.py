@@ -27,7 +27,7 @@ def process_line(line,cutoff):
         # header / blank / malformed line
         return None
 
-    if identpct > cutoff:
+    if identpct >= cutoff:
         v_col = ['IGHV', 'IGKV','IGLV', 'TRAV', 'TRBV', 'TRGV', 'TRDV']
         j_col = ['IGHJ', 'IGKJ','IGLJ', 'TRAJ', 'TRBJ', 'TRGJ', 'TRDJ']
         # 'IGHD_chr14' is the IgD constant region (record name in IMGT_VJC); the bare
@@ -94,7 +94,7 @@ def top_extract(input_file,add_file,output_file, output_vj, out_vgene, cutoff, s
 
         def write_query():
             # Write outputs for current_query (shared by the loop and the last query)
-            if v_max_line is not None and v_max_line[2] <= score_cutoff:
+            if v_max_line is not None and v_max_line[2] < score_cutoff:
                 return  # skip this query
 
             v_max = v_max_line[1] if v_max_line else 'NA'
